@@ -72,6 +72,31 @@ Known parity result:
 
 ## Change History
 
+### 2026-04-09 - Document the default MLP feature contract
+
+Request summary:
+- Confirm whether the current MLP input features match the provided 30-feature list.
+- Add an independent repository document that records the default MLP feature contract.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/MLP_FEATURES.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+
+Behavior changes:
+- Added a stable feature-contract document for default single and classed MLP inputs.
+- Documented that the provided 30-feature list exactly matches the default single MLP feature pool.
+- Documented that default classed MLP uses the same 6 categorical features plus per-group subsets of the 24 numeric features, rather than all 30 at once.
+
+Validation run:
+- Read and cross-checked feature definitions in:
+  - `cpu_perf_model/single_fair.py`
+  - `cpu_perf_model/classed/contracts.py`
+  - `cpu_perf_model/train_mlp.py`
+- `git -C /data/qc/dlrm/ORT/CPU_Perf_Model diff --check`
+
+Open risks:
+- This document reflects the current default `with_analytical` / fair-single configuration. If future work changes the feature branch or single-feature-pool construction, the document must be updated together with the code.
+
 ### 2026-04-09 - Establish nested repository workflow, worklog, and local skills
 
 Request summary:
