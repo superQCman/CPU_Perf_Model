@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "numa_tile": {
+    "cpu_clock_ghz": {
+      "values": [2.6, 2.8, 3.0, 3.2, 3.4],
+      "description": "CPU core frequency for one NUMA tile."
+    },
+    "l1d_kib_per_core": {
+      "values": [64, 96, 128],
+      "description": "Per-core L1D cache size."
+    },
+    "l2_kib_per_core": {
+      "values": [512, 768, 1024, 1280],
+      "description": "Per-core L2 cache size."
+    },
+    "l3_mib_per_tile": {
+      "values": [24, 48, 96, 192, 273],
+      "description": "Shared L3 capacity for one NUMA tile."
+    },
+    "memory_bandwidth_gb_s": {
+      "values": [100.0, 125.0, 150.0, 175.0, 200.0],
+      "description": "Local NUMA memory bandwidth."
+    },
+    "simd_width_bits": {
+      "values": [128, 256, 512],
+      "description": "SIMD datapath width."
+    },
+    "pipeline_width": {
+      "values": [2, 3, 4],
+      "description": "Unified pipeline width proxy."
+    }
+  },
+  "host": {
+    "total_memory_gb": {
+      "values": [512, 768, 1024, 1536],
+      "description": "Host memory capacity."
+    },
+    "ssd_capacity_gb": {
+      "values": [2000, 4000, 8000, 21000],
+      "description": "Host SSD capacity."
+    }
+  },
+  "search": {
+    "objective_metric": "qps_host_mean",
+    "top_k_parameters": 3,
+    "neighbor_span": 1,
+    "max_joint_candidates": 27
+  },
+  "constraints": {
+    "limits": {
+      "numa_tile.l3_latency_cycles": {
+        "max": 36.0
+      }
+    },
+    "optional": {
+      "core_mem_ratio": {
+        "enabled": false
+      },
+      "core_width_ratio": {
+        "enabled": false
+      },
+      "single_core_compute_cap": {
+        "enabled": false
+      }
+    }
+  }
+}

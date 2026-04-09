@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "profile_name": "kunpeng920_baseline",
+  "numa_tile": {
+    "architecture": "aarch64",
+    "vendor": "HiSilicon",
+    "model_name": "Kunpeng-920",
+    "threads_per_core": 1,
+    "cores_per_tile": 24,
+    "cpu_clock_ghz": 2.6,
+    "l1i_kib_per_core": 64,
+    "l1d_kib_per_core": 64,
+    "l2_kib_per_core": 512,
+    "l3_mib_per_tile": 24,
+    "l1_latency_cycles": 1,
+    "l2_latency_cycles": 10,
+    "l3_latency_cycles": 20,
+    "memory_bandwidth_gb_s": 100.0,
+    "memory_latency_ns": 90.0,
+    "remote_memory_latency_ns": 110.0,
+    "simd_width_bits": 128,
+    "pipeline_width": 4,
+    "cacheline_bytes": 64
+  },
+  "host": {
+    "socket_count": 4,
+    "numa_tiles": 8,
+    "numa_tiles_per_socket": 2,
+    "total_memory_gb": 1536,
+    "ssd_capacity_gb": 21000,
+    "replica_memory_gb": 96
+  },
+  "cost": {
+    "cpu_cost": 0.0,
+    "memory_cost": 0.0,
+    "ssd_cost": 0.0
+  }
+}

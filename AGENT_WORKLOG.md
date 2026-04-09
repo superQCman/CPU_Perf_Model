@@ -72,6 +72,44 @@ Known parity result:
 
 ## Change History
 
+### 2026-04-09 - Add isolated machine optimizer package
+
+Request summary:
+- Implement an isolated CPU best-machine optimizer under `CPU_Perf_Model/machine_optimizer/`.
+- Keep the existing root CLI, core package, and default artifact chain unchanged.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/__init__.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/contracts.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/config_loader.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/candidate_space.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/constraints.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/host_aggregation.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/scoring.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/search.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/reporting.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/cli.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/README.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/examples/base_hardware.json`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/examples/design_space.json`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/examples/price_sheet.json`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+
+Behavior changes:
+- Added a fully isolated `machine_optimizer/` package with its own CLI and examples.
+- Implemented config normalization, candidate generation, hard-constraint auditing, host throughput aggregation, one-factor sweep, iterative search, and report export.
+- Wired the scorer to reuse existing analytical, classed dataset, frozen single-MLP, and pipeline modules by import only, while keeping the root `cli.py` and `cpu_perf_model/` untouched.
+- Added isolated artifact outputs under `artifacts/latest/machine_optimizer/` with per-run and per-candidate work directories.
+
+Validation run:
+- `python -m py_compile ORT/CPU_Perf_Model/machine_optimizer/*.py`
+- `python ORT/CPU_Perf_Model/machine_optimizer/cli.py validate-config --base-hardware ORT/CPU_Perf_Model/machine_optimizer/examples/base_hardware.json --design-space ORT/CPU_Perf_Model/machine_optimizer/examples/design_space.json --price-sheet ORT/CPU_Perf_Model/machine_optimizer/examples/price_sheet.json`
+- Attempted baseline scoring smoke runs for the new scorer and CLI; config resolution and hardware-profile materialization succeeded, but the analytical export stage did not complete within the current tool-session observation path, so no full end-to-end scored run was confirmed in this turn.
+
+Open risks:
+- The isolated package compiles and validates config discovery, but the full analytical-to-pipeline scoring path still needs one confirmed end-to-end baseline run in this environment.
+- Example pricing and replica-memory values are placeholders and should be replaced before using the optimizer for official recommendation outputs.
+
 ### 2026-04-09 - Document the default MLP feature contract
 
 Request summary:
