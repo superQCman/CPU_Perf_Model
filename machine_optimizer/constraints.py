@@ -11,6 +11,8 @@ def apply_price_sheet(candidate: dict[str, Any], price_sheet: dict[str, float]) 
     resolved = copy.deepcopy(candidate)
     tile = resolved["numa_tile"]
     host = resolved["host"]
+    tiles_per_socket = max(int(host.get("numa_tiles_per_socket", 1)), 1)
+    host["socket_count"] = math.ceil(float(host.get("numa_tiles", 0)) / float(tiles_per_socket))
     total_cores = float(host.get("numa_tiles", 0)) * float(tile.get("cores_per_tile", 0))
     resolved["cost"]["cpu_cost"] = (
         total_cores * float(price_sheet.get("cpu_cost_per_core", 0.0))

@@ -217,3 +217,39 @@ Validation run:
 Open risks:
 - CPU-side requirement coverage is now much closer to the requested optimization formulation, but TB-scale embedding tiered storage, all2all communication, and heterogeneous CPU+NPU modeling are still out of scope for this isolated CPU-only package.
 - The current instruction-latency variable is a practical proxy (`vector_sp_add`) because that is what the analytical code path explicitly consumes today; broader instruction microarchitecture coverage would require extending the underlying analytical feature formulas.
+
+### 2026-04-09 - Validate machine optimizer end-to-end in the `ort` conda environment
+
+Request summary:
+- Run end-to-end validation for the isolated `machine_optimizer` package with the `ort` conda environment.
+- Analyze optimizer outputs against known CPU pipeline facts.
+- Identify and correct clear deviations between optimizer behavior and the expected pipeline reality.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/constraints.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/examples/design_space.json`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/README.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/scoring.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/host_aggregation.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+
+Behavior changes:
+- Added `host.numa_tiles` to the example search space and synchronized `host.socket_count` from `numa_tiles / numa_tiles_per_socket`, fixing the empty-feasible-region issue caused by holding an 8-tile host constant while enabling strict `core_mem_ratio` and `core_width_ratio` constraints.
+- Cached hardware-invariant engineered features in `CandidateScorer`, so candidate scoring no longer reparses the full 195.9k-row dataset for every feasible candidate during analytical rebuild.
+- Replaced the `machine_optimizer` classed-dataset path with a local optimized assembly path that reuses cached `feat_*` columns instead of triggering a second full-dataset `add_engineered_features()` pass through `cpu_perf_model.classed`.
+- Corrected the pipeline artifact export so `combined_predictions_<split>.csv` now matches `pipeline_runner` expectations and no longer collides on `node_name` during metadata recovery.
+- Fixed host-level objective aggregation so `objective_metric=qps_host_mean` correctly maps to the derived `predicted_qps_host` column instead of raising a `KeyError`.
+
+Validation run:
+- `conda env list`
+- `conda run -n ort python --version`
+- `conda run -n ort python -c "import importlib.util; ..."` to verify `onnxruntime`, `onnx`, `torch`, `numpy`, `pandas`, and `sklearn` in the `ort` environment
+- `conda run -n ort python ORT/CPU_Perf_Model/machine_optimizer/cli.py validate-config --base-hardware ORT/CPU_Perf_Model/machine_optimizer/examples/base_hardware.json --design-space ORT/CPU_Perf_Model/machine_optimizer/examples/design_space.json --price-sheet ORT/CPU_Perf_Model/machine_optimizer/examples/price_sheet.json`
+- `python -m py_compile /data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/*.py`
+- `conda run -n ort python -m ORT.CPU_Perf_Model.cpu_perf_model.infer_mlp_onnx --model-dir /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/cpu_single_only_report_validation/single_op/fair_single_mlp_same_split_same_feature_pool/model --input-csv /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/machine_optimizer/debug_stage/fair_dataset/test.csv --output-csv /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/machine_optimizer/debug_stage/inference/predictions.csv --provider cpu --batch-size 4096 --metrics-json /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/machine_optimizer/debug_stage/inference/metrics.json`
+- `python -u` timing probes against `build_analytical_features` showing approximately `34.5s` in `add_engineered_features`, `2.23s` in hardware-context rebuild, `61.1s` in `prepare_heavy_prediction_frame`, and `6.78s` in `add_calibrated_analytical_columns` on the full 195.9k-row dataset
+- Manual scored-candidate validation artifacts under `/data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/machine_optimizer/manual_eval_20260409`
+
+Open risks:
+- Full iterative `search` remains expensive because `prepare_heavy_prediction_frame()` still dominates per-candidate analytical rebuild time; the current fixes remove two redundant full-dataset feature-engineering passes, but they do not yet cache heavy-family shape preparation.
+- The manual validation report currently contains three fully scored candidates (`host.numa_tiles=2`, `host.numa_tiles=4`, and `host.numa_tiles=4 + cpu_clock_ghz=3.0`) plus the filtered baseline; the unfinished bandwidth candidate artifact was intentionally left out of the repaired report once the existing scored set was sufficient to validate optimizer directionality.

@@ -160,6 +160,7 @@ contract 层仅保留接口、默认关闭的可选约束包括：
 - `numa_tile.simd_width_bits`
 - `numa_tile.pipeline_width`
 - `numa_tile.fp_latency_cycles_vector_sp_add`
+- `host.numa_tiles`
 - `host.total_memory_gb`
 - `host.ssd_capacity_gb`
 
@@ -168,6 +169,7 @@ contract 层仅保留接口、默认关闭的可选约束包括：
 当前默认示例已经尽量贴近 `Requirements.md` 里的 CPU 约束优化口径：
 
 - cache 容量、cache latency、memory bandwidth、memory latency、instruction width、instruction latency、CPU 频率、pipeline width 都已经进入搜索空间。
+- `host.numa_tiles` 也进入了默认搜索空间，用于避免在固定 8 个 NUMA tile 时出现“核存比/核宽比无可行解”的空设计空间。
 - `core_mem_ratio`、`core_width_ratio`、`single_core_compute_cap` 在示例配置中默认开启。
 - `validate-config` 输出会附带 `cpu_requirement_alignment`，用于直接检查当前搜索变量和约束是否覆盖了 CPU requirement 的关键项。
 

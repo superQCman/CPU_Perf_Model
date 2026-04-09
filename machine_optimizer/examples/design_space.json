@@ -55,6 +55,10 @@
     }
   },
   "host": {
+    "numa_tiles": {
+      "values": [2, 4, 6, 8],
+      "description": "Host NUMA tile count. With 2 tiles per socket in the baseline topology, this effectively changes the processor/socket scale."
+    },
     "total_memory_gb": {
       "values": [768, 1024, 1536],
       "description": "Host memory capacity."

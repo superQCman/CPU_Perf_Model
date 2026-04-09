@@ -26,6 +26,14 @@ def aggregate_host_metrics(
         )
         out["actual_qps_host"] = out["actual_qps_tile"] * int(replica_count)
 
+    objective_column = {
+        "qps_tile_mean": "predicted_qps_tile",
+        "qps_host_mean": "predicted_qps_host",
+        "actual_qps_host_mean": "actual_qps_host",
+    }.get(str(objective_metric), str(objective_metric))
+    if objective_column not in out.columns:
+        raise KeyError(f"Unsupported objective_metric={objective_metric!r}; resolved column {objective_column!r} is missing")
+
     summary = {
         "combo_count": int(len(out)),
         "replica_count": int(replica_count),
@@ -36,7 +44,8 @@ def aggregate_host_metrics(
         "qps_host_p50": float(out["predicted_qps_host"].quantile(0.50)),
         "qps_host_p90": float(out["predicted_qps_host"].quantile(0.90)),
         "objective_metric": str(objective_metric),
-        "objective_value": float(out[str(objective_metric)].mean()),
+        "objective_column": objective_column,
+        "objective_value": float(out[objective_column].mean()),
     }
     if "actual_qps_host" in out.columns:
         summary["actual_qps_host_mean"] = float(out["actual_qps_host"].mean())

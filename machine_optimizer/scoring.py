@@ -32,10 +32,32 @@ class CandidateScorer:
         self.design_space = design_space
         self.price_sheet = price_sheet
         self.force = force
-        self.raw_dataset_df = pd.read_csv(runtime_paths.dataset_root / "dataset_full.csv", low_memory=False)
+        self.base_dataset_df = build_classed_dataset.load_dataset(runtime_paths.dataset_root)
+        self.raw_dataset_df = self.base_dataset_df
         self.analytical_params = json.loads(runtime_paths.analytical_parameters_json.read_text(encoding="utf-8"))
         self.template_profile = yaml.safe_load(runtime_paths.template_profile.read_text(encoding="utf-8")) or {}
+        # Shape parsing and operator feature engineering are hardware-invariant.
+        # Cache them once so candidate scoring only recomputes hardware-sensitive columns.
+        self.engineered_dataset_df = self._build_engineered_dataset(self.raw_dataset_df)
+        self.refreshed_engineered_df = self._build_refreshed_engineered_columns(self.engineered_dataset_df)
         self._result_cache: dict[str, dict[str, Any]] = {}
+
+    def _build_engineered_dataset(self, frame: pd.DataFrame) -> pd.DataFrame:
+        base = build_analytical_features._drop_project_derived_columns(frame)
+        return build_analytical_features.add_engineered_features(base)
+
+    def _build_refreshed_engineered_columns(self, frame: pd.DataFrame) -> pd.DataFrame:
+        columns = [
+            "row_uid",
+            "feat_lookup_count",
+            "feat_output_elements_per_lookup",
+            "feat_gemm_m",
+            "feat_gemm_n",
+            "feat_gemm_k",
+            "feat_gemm_mac_count",
+            "feat_gemm_bytes_per_mac",
+        ]
+        return frame[[column for column in columns if column in frame.columns]].copy()
 
     def _format_kib(self, value: float) -> str:
         integer = int(round(float(value)))
@@ -129,9 +151,14 @@ class CandidateScorer:
     def _export_analytical_features(self, hardware_profile_path: Path, candidate_dir: Path) -> tuple[Path, dict[str, Any]]:
         analytical_dir = candidate_dir / "analytical"
         analytical_dir.mkdir(parents=True, exist_ok=True)
-        rebuilt_df = build_analytical_features.rebuild_local_features(
-            self.raw_dataset_df,
-            hardware_profile_path=hardware_profile_path,
+        hardware_features = build_analytical_features.load_hardware_features(hardware_profile_path)
+        rebuilt_df = build_analytical_features.add_operator_hardware_context(
+            self.engineered_dataset_df,
+            hardware_features=hardware_features,
+        )
+        rebuilt_df = build_analytical_features.add_analytical_hardware_software_features(rebuilt_df)
+        rebuilt_df["op_class"] = rebuilt_df.get("op_type", pd.Series("", index=rebuilt_df.index)).map(
+            build_analytical_features.resolve_op_class
         )
         heavy_df = build_analytical_features.prepare_heavy_prediction_frame(rebuilt_df)
         feature_df = build_analytical_features.add_calibrated_analytical_columns(
@@ -158,11 +185,161 @@ class CandidateScorer:
 
     def _build_candidate_classed_dataset(self, analytical_dir: Path, candidate_dir: Path) -> tuple[Path, dict[str, Any]]:
         classed_dir = candidate_dir / "classed_data"
-        payload = build_classed_dataset.build_classed_dataset_artifacts(
-            input_data_dir=self.runtime_paths.dataset_root,
-            analytical_dir=analytical_dir,
-            output_dir=classed_dir,
-            feature_branch="with_analytical",
+        classed_dir.mkdir(parents=True, exist_ok=True)
+        datasets_dir = classed_dir / "datasets"
+        datasets_dir.mkdir(parents=True, exist_ok=True)
+
+        feature_branch = "with_analytical"
+        branch_features = build_classed_dataset.resolve_branch_features(feature_branch)
+        branch_categorical_features = tuple(build_classed_dataset.resolve_branch_categorical_features(feature_branch))
+        model_group_order = build_classed_dataset.resolve_model_group_order(feature_branch)
+        model_group_op_types = build_classed_dataset.resolve_model_group_op_types(feature_branch)
+
+        merged = self.base_dataset_df.merge(
+            self.refreshed_engineered_df,
+            on="row_uid",
+            how="left",
+            validate="one_to_one",
+            suffixes=("", "__refreshed"),
+        )
+        for column in [
+            "feat_lookup_count",
+            "feat_output_elements_per_lookup",
+            "feat_gemm_m",
+            "feat_gemm_n",
+            "feat_gemm_k",
+            "feat_gemm_mac_count",
+            "feat_gemm_bytes_per_mac",
+        ]:
+            refreshed_column = f"{column}__refreshed"
+            if refreshed_column in merged.columns:
+                merged[column] = pd.to_numeric(merged[refreshed_column], errors="coerce").fillna(
+                    pd.to_numeric(merged.get(column), errors="coerce")
+                )
+                merged = merged.drop(columns=[refreshed_column])
+
+        static_thread_df = build_classed_dataset.build_static_thread_columns(merged)
+        merged = merged.merge(
+            static_thread_df,
+            on="row_uid",
+            how="left",
+            validate="one_to_one",
+            suffixes=("", "__resolved"),
+        )
+        if "inter_threads__resolved" in merged.columns:
+            merged["inter_threads"] = pd.to_numeric(merged["inter_threads__resolved"], errors="coerce").fillna(
+                pd.to_numeric(merged.get("inter_threads"), errors="coerce")
+            )
+            merged = merged.drop(columns=["inter_threads__resolved"])
+        merged["inter_threads"] = pd.to_numeric(merged.get("inter_threads"), errors="coerce").fillna(1.0)
+        merged["model_group"] = merged["op_type"].map(
+            lambda op_type: build_classed_dataset.resolve_model_group(feature_branch, op_type)
+        ).astype(str)
+
+        analytical_df = build_classed_dataset.load_analytical_features(analytical_dir)
+        merged = build_classed_dataset.attach_analytical_columns(merged, analytical_df)
+        missing = int(merged["op_class"].isna().sum()) if "op_class" in merged.columns else len(merged)
+        if missing > 0:
+            raise RuntimeError(f"Analytical features are missing for {missing} rows")
+        merged["op_class"] = merged["op_class"].fillna("mixed_balanced").astype(str)
+        merged["ana_calib_family"] = merged["ana_calib_family"].fillna("not_used").astype(str)
+        merged["ana_calib_superfamily"] = merged["ana_calib_superfamily"].fillna("not_used").astype(str)
+        merged["ana_calib_regime"] = merged["ana_calib_regime"].fillna("not_used").astype(str)
+
+        merged_path = classed_dir / "classed_dataset_full.csv"
+        merged.to_csv(merged_path, index=False)
+
+        model_group_summary: dict[str, Any] = {}
+        op_type_class_map = dict(build_classed_dataset.dataset_summary_op_type_map(merged))
+        op_type_model_group_map = {
+            op_type: resolved_group
+            for resolved_group, op_types in model_group_op_types.items()
+            for op_type in op_types
+        }
+
+        for model_group in model_group_order:
+            group_dir = datasets_dir / model_group
+            group_dir.mkdir(parents=True, exist_ok=True)
+            group_df = merged[merged["model_group"] == model_group].copy()
+            group_df = group_df.sort_values("_source_order", kind="stable").reset_index(drop=True)
+            for split_name in ["train", "val", "test"]:
+                split_df = group_df[group_df["split"] == split_name].copy()
+                split_df.to_csv(group_dir / f"{split_name}.csv", index=False)
+            group_df.to_csv(group_dir / "dataset_full.csv", index=False)
+
+            manifest = build_classed_dataset.feature_manifest_payload(model_group, feature_branch)
+            manifest["op_type_class_map"] = op_type_class_map
+            manifest["op_type_model_group_map"] = op_type_model_group_map
+            manifest["feature_descriptions"] = {
+                **{
+                    key: build_classed_dataset.CLASSED_FEATURE_DESCRIPTIONS[key]
+                    for key in branch_categorical_features
+                    if key in build_classed_dataset.CLASSED_FEATURE_DESCRIPTIONS
+                },
+                **{
+                    key: build_classed_dataset.CLASSED_FEATURE_DESCRIPTIONS[key]
+                    for key in branch_features[model_group]
+                    if key in build_classed_dataset.CLASSED_FEATURE_DESCRIPTIONS
+                },
+            }
+            (group_dir / "feature_columns.json").write_text(
+                json.dumps(manifest, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            model_group_summary[model_group] = {
+                "class_dir": str(group_dir),
+                "op_class": str(group_df["op_class"].iloc[0]) if not group_df.empty else "",
+                "op_types": list(model_group_op_types.get(model_group, ())),
+                "row_count": int(len(group_df)),
+                "split_row_counts": {
+                    split_name: int((group_df["split"] == split_name).sum())
+                    for split_name in ["train", "val", "test"]
+                },
+                "numeric_features": list(branch_features[model_group]),
+                "categorical_features": list(branch_categorical_features),
+            }
+
+        analytical_feature_descriptions: dict[str, str] = {}
+        for key in [
+            "ana_calib_total_us",
+            "ana_calib_mem_us",
+            "ana_calib_compute_us",
+            "ana_calib_overhead_us",
+            "ana_calib_family",
+            "ana_calib_superfamily",
+            "ana_calib_regime",
+        ]:
+            if key in build_classed_dataset.CLASSED_FEATURE_DESCRIPTIONS:
+                analytical_feature_descriptions[key] = build_classed_dataset.CLASSED_FEATURE_DESCRIPTIONS[key]
+
+        payload = {
+            "input_data_dir": str(self.runtime_paths.dataset_root),
+            "feature_branch": feature_branch,
+            "analytical_enabled": True,
+            "analytical_dir": str(analytical_dir),
+            "output_dir": str(classed_dir),
+            "baseline_compare_dir": str(build_classed_dataset.BASELINE_COMPARE_DIR),
+            "routing_policy": "static_op_type",
+            "op_type_class_map": op_type_class_map,
+            "op_type_model_group_map": op_type_model_group_map,
+            "shared_categorical_features": list(branch_categorical_features),
+            "model_group_order": list(model_group_order),
+            "per_model_group_numeric_features": {key: list(value) for key, value in branch_features.items()},
+            "per_class_numeric_features": {key: list(value) for key, value in branch_features.items()},
+            "feature_descriptions": build_classed_dataset.CLASSED_FEATURE_DESCRIPTIONS,
+            "analytical_feature_descriptions": analytical_feature_descriptions,
+            "merged_dataset_csv": str(merged_path),
+            "model_groups": model_group_summary,
+            "classes": model_group_summary,
+        }
+        (classed_dir / "dataset_summary.json").write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        (classed_dir / "manifest.json").write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False),
+            encoding="utf-8",
         )
         return classed_dir, payload
 
@@ -190,9 +367,18 @@ class CandidateScorer:
         combined_dir = artifact_root / "models" / "combined"
         combined_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(classed_dir / "classed_dataset_full.csv", artifact_root / "classed_dataset_full.csv")
-        shutil.copy2(
-            inference_dir / "predictions.csv",
+        predictions_df = pd.read_csv(inference_dir / "predictions.csv", low_memory=False)
+        prediction_columns = [
+            column
+            for column in ["row_uid", "case_id", "combo", "target_mode", "pred_us", "target_us", "abs_error_us", "ape"]
+            if column in predictions_df.columns
+        ]
+        required_columns = {"row_uid", "case_id", "combo", "pred_us"}
+        if not required_columns.issubset(prediction_columns):
+            raise KeyError("predictions.csv must contain row_uid, case_id, combo, and pred_us for pipeline evaluation")
+        predictions_df[prediction_columns].to_csv(
             combined_dir / f"combined_predictions_{self.runtime_paths.split}.csv",
+            index=False,
         )
         manifest = {
             "classed_dataset_full_csv": str(artifact_root / "classed_dataset_full.csv"),
