@@ -106,6 +106,10 @@ class CandidateScorer:
 
         profile.setdefault("instruction", {})
         profile["instruction"]["simd_width_bits"] = int(tile["simd_width_bits"])
+        profile["instruction"].setdefault("fp_latency_cycles", {})
+        profile["instruction"]["fp_latency_cycles"]["vector_sp_add"] = float(
+            tile.get("fp_latency_cycles_vector_sp_add", 5.0)
+        )
         return profile
 
     def _write_hardware_profile(self, candidate: dict[str, Any], candidate_dir: Path) -> Path:

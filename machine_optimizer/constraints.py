@@ -34,7 +34,12 @@ def compute_derived_metrics(candidate: dict[str, Any]) -> dict[str, float]:
     ssd_cost = float(candidate["cost"].get("ssd_cost", 0.0))
 
     host_total_cores = float(host.get("numa_tiles", 0)) * float(tile.get("cores_per_tile", 0))
-    host_total_bandwidth = float(host.get("numa_tiles", 0)) * float(tile.get("memory_bandwidth_gb_s", 0.0))
+    host_total_bandwidth = float(
+        host.get(
+            "memory_bandwidth_gb_s_total",
+            float(host.get("numa_tiles", 0)) * float(tile.get("memory_bandwidth_gb_s", 0.0)),
+        )
+    )
     replica_memory_gb = max(float(host.get("replica_memory_gb", 0.0)), 1e-9)
     replica_count_memory = math.floor(float(host.get("total_memory_gb", 0.0)) / replica_memory_gb)
     replica_count = max(

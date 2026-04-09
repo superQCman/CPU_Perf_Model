@@ -1,6 +1,10 @@
 {
   "schema_version": 1,
   "numa_tile": {
+    "cores_per_tile": {
+      "values": [12, 16, 24, 32, 40],
+      "description": "Per-NUMA core count. With two NUMA tiles per socket, 40 cores per tile corresponds to 80 cores per processor."
+    },
     "cpu_clock_ghz": {
       "values": [2.6, 2.8, 3.0, 3.2, 3.4],
       "description": "CPU core frequency for one NUMA tile."
@@ -17,9 +21,25 @@
       "values": [24, 48, 96, 192, 273],
       "description": "Shared L3 capacity for one NUMA tile."
     },
+    "l1_latency_cycles": {
+      "values": [1, 2, 4],
+      "description": "L1 response latency in cycles."
+    },
+    "l2_latency_cycles": {
+      "values": [6, 8, 10],
+      "description": "L2 response latency in cycles."
+    },
+    "l3_latency_cycles": {
+      "values": [20, 28, 36],
+      "description": "L3 response latency in cycles."
+    },
     "memory_bandwidth_gb_s": {
       "values": [100.0, 125.0, 150.0, 175.0, 200.0],
       "description": "Local NUMA memory bandwidth."
+    },
+    "memory_latency_ns": {
+      "values": [70.0, 90.0, 110.0, 130.0],
+      "description": "Local NUMA memory latency."
     },
     "simd_width_bits": {
       "values": [128, 256, 512],
@@ -28,11 +48,15 @@
     "pipeline_width": {
       "values": [2, 3, 4],
       "description": "Unified pipeline width proxy."
+    },
+    "fp_latency_cycles_vector_sp_add": {
+      "values": [3.0, 4.0, 5.0, 6.0],
+      "description": "Vector FP add latency in cycles, used as the current instruction-latency proxy."
     }
   },
   "host": {
     "total_memory_gb": {
-      "values": [512, 768, 1024, 1536],
+      "values": [768, 1024, 1536],
       "description": "Host memory capacity."
     },
     "ssd_capacity_gb": {
@@ -54,13 +78,13 @@
     },
     "optional": {
       "core_mem_ratio": {
-        "enabled": false
+        "enabled": true
       },
       "core_width_ratio": {
-        "enabled": false
+        "enabled": true
       },
       "single_core_compute_cap": {
-        "enabled": false
+        "enabled": true
       }
     }
   }

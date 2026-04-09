@@ -8,6 +8,8 @@ from typing import Any
 import yaml
 
 from .contracts import (
+    CPU_REQUIREMENT_CONSTRAINT_GROUPS,
+    CPU_REQUIREMENT_VARIABLE_GROUPS,
     DEFAULT_ANALYTICAL_ROOT,
     DEFAULT_OUTPUT_ROOT,
     DEFAULT_SINGLE_MODEL_DIR_CANDIDATES,
@@ -17,6 +19,7 @@ from .contracts import (
     RuntimePaths,
     SearchOptions,
     default_constraint_spec,
+    supported_design_parameter_metadata,
 )
 
 
@@ -73,6 +76,10 @@ def normalize_base_hardware(payload: dict[str, Any]) -> dict[str, Any]:
         "remote_memory_latency_ns": _safe_float(raw_tile.get("remote_memory_latency_ns", raw_tile.get("memory_latency_ns", 90.0) + 20.0), field_name="numa_tile.remote_memory_latency_ns"),
         "simd_width_bits": _safe_int(raw_tile["simd_width_bits"], field_name="numa_tile.simd_width_bits"),
         "pipeline_width": _safe_int(raw_tile["pipeline_width"], field_name="numa_tile.pipeline_width"),
+        "fp_latency_cycles_vector_sp_add": _safe_float(
+            raw_tile.get("fp_latency_cycles_vector_sp_add", 5.0),
+            field_name="numa_tile.fp_latency_cycles_vector_sp_add",
+        ),
         "cacheline_bytes": _safe_int(raw_tile.get("cacheline_bytes", 64), field_name="numa_tile.cacheline_bytes"),
     }
 
@@ -132,7 +139,15 @@ def normalize_design_space(payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(raw_section, dict):
             raise ValueError(f"design_space.{scope} must be a mapping")
         for key, raw_spec in raw_section.items():
-            parameter_specs.append(_parse_parameter_spec(f"{scope}.{key}", raw_spec))
+            spec = _parse_parameter_spec(f"{scope}.{key}", raw_spec)
+            metadata = supported_design_parameter_metadata(spec.path)
+            if metadata is None:
+                raise ValueError(
+                    f"Unsupported design-space parameter {spec.path}. "
+                    "Only variables with a defined propagation path into analytical scoring, "
+                    "host aggregation, or hard constraints are allowed."
+                )
+            parameter_specs.append(spec)
 
     constraints = default_constraint_spec()
     raw_constraints = payload.get("constraints", {})
@@ -283,6 +298,62 @@ def build_validation_summary(
     price_sheet: dict[str, float],
     runtime_paths: RuntimePaths,
 ) -> dict[str, Any]:
+    parameter_paths = {spec.path for spec in design_space["parameter_specs"]}
+    limit_paths = set(design_space["constraints"]["limits"].keys())
+    optional_constraints = design_space["constraints"]["optional"]
+
+    variable_alignment: list[dict[str, Any]] = []
+    for group in CPU_REQUIREMENT_VARIABLE_GROUPS:
+        required_paths = tuple(group["required_paths"])
+        selected_paths = [path for path in required_paths if path in parameter_paths]
+        if len(selected_paths) == len(required_paths):
+            status = "covered"
+        elif selected_paths:
+            status = "partial"
+        else:
+            status = "missing"
+        variable_alignment.append(
+            {
+                "name": group["name"],
+                "status": status,
+                "required_paths": list(required_paths),
+                "selected_paths": selected_paths,
+            }
+        )
+
+    constraint_alignment: list[dict[str, Any]] = []
+    for group in CPU_REQUIREMENT_CONSTRAINT_GROUPS:
+        limit_paths_required = tuple(group.get("limit_paths", ()))
+        optional_names_required = tuple(group.get("optional_constraints", ()))
+        present_limit_paths = [path for path in limit_paths_required if path in limit_paths]
+        enabled_optional = [
+            name
+            for name in optional_names_required
+            if bool(optional_constraints.get(name, {}).get("enabled", False))
+        ]
+        available_optional = [name for name in optional_names_required if name in optional_constraints]
+        if limit_paths_required:
+            status = "covered" if len(present_limit_paths) == len(limit_paths_required) else "missing"
+        elif optional_names_required:
+            if len(enabled_optional) == len(optional_names_required):
+                status = "covered"
+            elif available_optional:
+                status = "available_not_enabled"
+            else:
+                status = "missing"
+        else:
+            status = "missing"
+        constraint_alignment.append(
+            {
+                "name": group["name"],
+                "status": status,
+                "required_limit_paths": list(limit_paths_required),
+                "present_limit_paths": present_limit_paths,
+                "required_optional_constraints": list(optional_names_required),
+                "enabled_optional_constraints": enabled_optional,
+            }
+        )
+
     return {
         "base_profile_name": base_hardware.get("profile_name", ""),
         "parameter_count": len(design_space["parameter_specs"]),
@@ -290,10 +361,17 @@ def build_validation_summary(
             {
                 "path": spec.path,
                 "value_count": len(spec.values),
+                "role": supported_design_parameter_metadata(spec.path)["role"],
+                "description": supported_design_parameter_metadata(spec.path)["description"],
+                "requirement_tags": supported_design_parameter_metadata(spec.path)["requirement_tags"],
             }
             for spec in design_space["parameter_specs"]
         ],
         "objective_metric": design_space["search"].objective_metric,
+        "cpu_requirement_alignment": {
+            "performance_variables": variable_alignment,
+            "constraints": constraint_alignment,
+        },
         "runtime_paths": {
             "dataset_root": str(runtime_paths.dataset_root),
             "analytical_root": str(runtime_paths.analytical_root),

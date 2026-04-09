@@ -26,7 +26,7 @@ python ORT/CPU_Perf_Model/machine_optimizer/cli.py <subcommand> [args]
 - `--base-hardware`
   基线硬件画像。定义当前参考机型的完整硬件参数，包括 `numa_tile`、`host` 和 `cost` 三层。这些值一部分会直接注入建模链路，一部分会用于整机聚合和成本约束。
 - `--design-space`
-  搜索空间定义。每个可调参数用点路径表示，例如 `numa_tile.cpu_clock_ghz`、`host.total_memory_gb`，每个路径对应一组离散候选值。这里还可以覆盖约束上限、开启可选约束、配置搜索超参数。
+  搜索空间定义。每个可调参数用点路径表示，例如 `numa_tile.cpu_clock_ghz`、`numa_tile.l3_latency_cycles`、`host.total_memory_gb`，每个路径对应一组离散候选值。这里还可以覆盖约束上限、开启可选约束、配置搜索超参数。当前实现会拒绝不具备真实传播路径的“死变量”。
 - `--price-sheet`
   价格表。当前支持 `cpu_cost_per_core`、`memory_cost_per_gb`、`ssd_cost_per_gb`、`system_base_cost`。优化器会根据候选机型自动换算出 `cpu_cost`、`memory_cost`、`ssd_cost` 和 `total_cost`。
 
@@ -79,6 +79,7 @@ python ORT/CPU_Perf_Model/machine_optimizer/cli.py <subcommand> [args]
 - `remote_memory_latency_ns`
 - `simd_width_bits`
 - `pipeline_width`
+- `fp_latency_cycles_vector_sp_add`
 - `cacheline_bytes`
 
 其中：
@@ -86,6 +87,7 @@ python ORT/CPU_Perf_Model/machine_optimizer/cli.py <subcommand> [args]
 - `cores_per_tile`、`cpu_clock_ghz`、`simd_width_bits`、`pipeline_width` 代表单 NUMA 的计算与执行宽度。
 - `l1/l2/l3` 容量和 latency 代表 cache 层级能力。
 - `memory_bandwidth_gb_s`、`memory_latency_ns`、`remote_memory_latency_ns` 代表 NUMA 内存侧能力。
+- `fp_latency_cycles_vector_sp_add` 是当前 analytical 链路里显式使用的指令延时代理变量，对应向量 FP add latency。
 - `architecture`、`vendor`、`model_name`、`threads_per_core`、`cacheline_bytes` 当前主要用于 profile 物化和上下文记录，不直接作为默认搜索维度。
 
 `base_hardware.host` 当前涉及：
@@ -137,7 +139,7 @@ python ORT/CPU_Perf_Model/machine_optimizer/cli.py <subcommand> [args]
 - `cost.ssd_cost`
 - `derived.total_cost`
 
-仅保留接口、默认关闭的可选约束包括：
+contract 层仅保留接口、默认关闭的可选约束包括：
 
 - `core_mem_ratio`
 - `core_width_ratio`
@@ -145,17 +147,29 @@ python ORT/CPU_Perf_Model/machine_optimizer/cli.py <subcommand> [args]
 
 当前示例 `design_space` 实际在搜索的参数子集是：
 
+- `numa_tile.cores_per_tile`
 - `numa_tile.cpu_clock_ghz`
 - `numa_tile.l1d_kib_per_core`
 - `numa_tile.l2_kib_per_core`
 - `numa_tile.l3_mib_per_tile`
+- `numa_tile.l1_latency_cycles`
+- `numa_tile.l2_latency_cycles`
+- `numa_tile.l3_latency_cycles`
 - `numa_tile.memory_bandwidth_gb_s`
+- `numa_tile.memory_latency_ns`
 - `numa_tile.simd_width_bits`
 - `numa_tile.pipeline_width`
+- `numa_tile.fp_latency_cycles_vector_sp_add`
 - `host.total_memory_gb`
 - `host.ssd_capacity_gb`
 
 也就是说，README 里列出的硬件字段是“当前优化器支持并理解的全部字段”，而不是“默认示例一定都会扫到的字段”。
+
+当前默认示例已经尽量贴近 `Requirements.md` 里的 CPU 约束优化口径：
+
+- cache 容量、cache latency、memory bandwidth、memory latency、instruction width、instruction latency、CPU 频率、pipeline width 都已经进入搜索空间。
+- `core_mem_ratio`、`core_width_ratio`、`single_core_compute_cap` 在示例配置中默认开启。
+- `validate-config` 输出会附带 `cpu_requirement_alignment`，用于直接检查当前搜索变量和约束是否覆盖了 CPU requirement 的关键项。
 
 **示例**
 
@@ -168,7 +182,7 @@ python ORT/CPU_Perf_Model/machine_optimizer/cli.py validate-config \
   --price-sheet ORT/CPU_Perf_Model/machine_optimizer/examples/price_sheet.json
 ```
 
-这个命令会输出归一化后的配置摘要，以及自动解析到的 `dataset_root`、`analytical_parameters_json`、`single_model_dir`、`template_profile` 等运行时路径。它适合在正式跑搜索前先确认环境和配置契约。
+这个命令会输出归一化后的配置摘要，以及自动解析到的 `dataset_root`、`analytical_parameters_json`、`single_model_dir`、`template_profile` 等运行时路径。它适合在正式跑搜索前先确认环境和配置契约。当前输出还会包含 `cpu_requirement_alignment`，可直接看到哪些 CPU requirement 已被搜索变量覆盖、哪些约束已经启用。
 
 执行完整搜索：
 

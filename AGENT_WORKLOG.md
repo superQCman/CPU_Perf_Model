@@ -183,3 +183,37 @@ Validation run:
 
 Open risks:
 - The README reflects the current v1 implementation surface. If future work extends candidate schemas, pricing rules, or the search pipeline, the documentation must be updated together with those contract changes.
+
+### 2026-04-09 - Extend machine optimizer CPU requirement coverage
+
+Request summary:
+- Raise the isolated `machine_optimizer` CPU scope so it basically satisfies the CPU-side optimization requirements in `Requirements.md`.
+- Ensure the default example search space reaches the analytical model for the required CPU variables and that config validation can report requirement coverage directly.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/contracts.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/config_loader.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/constraints.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/scoring.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/examples/base_hardware.json`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/examples/design_space.json`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/README.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+
+Behavior changes:
+- Added an explicit supported-parameter contract so `design_space` now rejects unsupported or non-propagating variables.
+- Extended the normalized hardware schema with the current instruction-latency proxy field `numa_tile.fp_latency_cycles_vector_sp_add`.
+- Wired that instruction-latency field into the generated hardware profile so it propagates into analytical feature rebuilding.
+- Corrected host-total-bandwidth derivation to honor an explicit host override when provided.
+- Expanded the example search space to cover CPU-side requirement variables including core count, cache latencies, memory latency, and instruction latency.
+- Enabled the example `core_mem_ratio`, `core_width_ratio`, and `single_core_compute_cap` optional constraints.
+- Extended `validate-config` so it emits `cpu_requirement_alignment`, summarizing whether CPU requirement variable groups and constraints are covered by the current config.
+
+Validation run:
+- `python -m py_compile ORT/CPU_Perf_Model/machine_optimizer/*.py`
+- `python ORT/CPU_Perf_Model/machine_optimizer/cli.py validate-config --base-hardware ORT/CPU_Perf_Model/machine_optimizer/examples/base_hardware.json --design-space ORT/CPU_Perf_Model/machine_optimizer/examples/design_space.json --price-sheet ORT/CPU_Perf_Model/machine_optimizer/examples/price_sheet.json`
+- `git -C /data/qc/dlrm/ORT/CPU_Perf_Model diff --check`
+
+Open risks:
+- CPU-side requirement coverage is now much closer to the requested optimization formulation, but TB-scale embedding tiered storage, all2all communication, and heterogeneous CPU+NPU modeling are still out of scope for this isolated CPU-only package.
+- The current instruction-latency variable is a practical proxy (`vector_sp_add`) because that is what the analytical code path explicitly consumes today; broader instruction microarchitecture coverage would require extending the underlying analytical feature formulas.

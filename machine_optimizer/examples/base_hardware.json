@@ -20,6 +20,7 @@
     "remote_memory_latency_ns": 110.0,
     "simd_width_bits": 128,
     "pipeline_width": 4,
+    "fp_latency_cycles_vector_sp_add": 5.0,
     "cacheline_bytes": 64
   },
   "host": {

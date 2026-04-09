@@ -37,6 +37,193 @@ DEFAULT_OBJECTIVE_METRIC = "qps_host_mean"
 DEFAULT_INFERENCE_BATCH_SIZE = 4096
 DEFAULT_INFERENCE_PROVIDER = "cpu"
 
+DESIGN_PARAMETER_METADATA: dict[str, dict[str, Any]] = {
+    "numa_tile.cores_per_tile": {
+        "role": "analytical_sensitive",
+        "description": "Single-NUMA core count used by analytical active-core ceilings, cache sharing, and host core-cost derivation.",
+        "requirement_tags": ["cpu_core_count", "cpu_cost", "core_mem_ratio"],
+    },
+    "numa_tile.cpu_clock_ghz": {
+        "role": "analytical_sensitive",
+        "description": "CPU core frequency used by analytical latency and throughput formulas.",
+        "requirement_tags": ["cpu_frequency", "single_core_compute_cap"],
+    },
+    "numa_tile.l1d_kib_per_core": {
+        "role": "analytical_sensitive",
+        "description": "Per-core L1D cache size used by working-set fit and cache-capacity constraints.",
+        "requirement_tags": ["cache_capacity"],
+    },
+    "numa_tile.l2_kib_per_core": {
+        "role": "analytical_sensitive",
+        "description": "Per-core L2 cache size used by working-set fit and cache-capacity constraints.",
+        "requirement_tags": ["cache_capacity"],
+    },
+    "numa_tile.l3_mib_per_tile": {
+        "role": "analytical_sensitive",
+        "description": "Per-NUMA shared L3 capacity used by working-set fit and cache-capacity constraints.",
+        "requirement_tags": ["cache_capacity"],
+    },
+    "numa_tile.l1_latency_cycles": {
+        "role": "analytical_sensitive",
+        "description": "L1 response latency used by analytical cache-level latency estimation.",
+        "requirement_tags": ["cache_latency"],
+    },
+    "numa_tile.l2_latency_cycles": {
+        "role": "analytical_sensitive",
+        "description": "L2 response latency used by analytical cache-level latency estimation.",
+        "requirement_tags": ["cache_latency"],
+    },
+    "numa_tile.l3_latency_cycles": {
+        "role": "analytical_sensitive",
+        "description": "L3 response latency used by analytical cache-level latency estimation.",
+        "requirement_tags": ["cache_latency"],
+    },
+    "numa_tile.memory_bandwidth_gb_s": {
+        "role": "analytical_sensitive",
+        "description": "Local NUMA memory bandwidth used by roofline-style bandwidth limits and host bandwidth derivation.",
+        "requirement_tags": ["memory_bandwidth", "host_total_bandwidth"],
+    },
+    "numa_tile.memory_latency_ns": {
+        "role": "analytical_sensitive",
+        "description": "Local memory latency used by analytical DRAM-latency fallback paths.",
+        "requirement_tags": ["memory_latency"],
+    },
+    "numa_tile.simd_width_bits": {
+        "role": "analytical_sensitive",
+        "description": "SIMD width used by analytical vector-lane throughput estimates.",
+        "requirement_tags": ["instruction_width", "single_core_compute_cap"],
+    },
+    "numa_tile.pipeline_width": {
+        "role": "analytical_sensitive",
+        "description": "Pipeline width proxy used by issue-slot estimation and width-ratio constraints.",
+        "requirement_tags": ["pipeline_width", "single_core_compute_cap", "core_width_ratio"],
+    },
+    "numa_tile.fp_latency_cycles_vector_sp_add": {
+        "role": "analytical_sensitive",
+        "description": "FP vector add latency used by analytical instruction-latency proxy terms.",
+        "requirement_tags": ["instruction_latency"],
+    },
+    "host.numa_tiles": {
+        "role": "host_aggregation_sensitive",
+        "description": "Number of deployable NUMA tiles used by replica-count, host-bandwidth, and host-cost derivation.",
+        "requirement_tags": ["host_replica_count", "cpu_cost", "host_total_bandwidth"],
+    },
+    "host.total_memory_gb": {
+        "role": "host_aggregation_sensitive",
+        "description": "Host memory capacity used by replica-count, memory-cost, and memory-capacity constraints.",
+        "requirement_tags": ["host_memory_capacity", "memory_cost", "core_mem_ratio"],
+    },
+    "host.replica_memory_gb": {
+        "role": "host_aggregation_sensitive",
+        "description": "Per-replica memory footprint used by replica-count aggregation.",
+        "requirement_tags": ["host_replica_count"],
+    },
+    "host.ssd_capacity_gb": {
+        "role": "constraint_only",
+        "description": "SSD capacity currently affects only SSD-related cost and feasibility, not analytical throughput prediction.",
+        "requirement_tags": ["ssd_cost"],
+    },
+    "host.memory_bandwidth_gb_s_total": {
+        "role": "constraint_only",
+        "description": "Optional explicit host-total memory bandwidth override used by host-level bandwidth constraints.",
+        "requirement_tags": ["host_total_bandwidth"],
+    },
+}
+
+CPU_REQUIREMENT_VARIABLE_GROUPS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "cache_capacity",
+        "required_paths": (
+            "numa_tile.l1d_kib_per_core",
+            "numa_tile.l2_kib_per_core",
+            "numa_tile.l3_mib_per_tile",
+        ),
+    },
+    {
+        "name": "cache_latency",
+        "required_paths": (
+            "numa_tile.l1_latency_cycles",
+            "numa_tile.l2_latency_cycles",
+            "numa_tile.l3_latency_cycles",
+        ),
+    },
+    {"name": "memory_bandwidth", "required_paths": ("numa_tile.memory_bandwidth_gb_s",)},
+    {"name": "memory_latency", "required_paths": ("numa_tile.memory_latency_ns",)},
+    {"name": "instruction_width", "required_paths": ("numa_tile.simd_width_bits",)},
+    {"name": "instruction_latency", "required_paths": ("numa_tile.fp_latency_cycles_vector_sp_add",)},
+    {"name": "cpu_frequency", "required_paths": ("numa_tile.cpu_clock_ghz",)},
+    {"name": "pipeline_width", "required_paths": ("numa_tile.pipeline_width",)},
+    {"name": "cpu_core_count", "required_paths": ("numa_tile.cores_per_tile",)},
+    {"name": "host_memory_capacity", "required_paths": ("host.total_memory_gb",)},
+)
+
+CPU_REQUIREMENT_CONSTRAINT_GROUPS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "cache_capacity_bounds",
+        "limit_paths": (
+            "numa_tile.l1d_kib_per_core",
+            "numa_tile.l2_kib_per_core",
+            "numa_tile.l3_mib_per_tile",
+        ),
+    },
+    {
+        "name": "cache_latency_bounds",
+        "limit_paths": (
+            "numa_tile.l1_latency_cycles",
+            "numa_tile.l2_latency_cycles",
+            "numa_tile.l3_latency_cycles",
+        ),
+    },
+    {
+        "name": "instruction_width_bound",
+        "limit_paths": ("numa_tile.simd_width_bits",),
+    },
+    {
+        "name": "pipeline_width_bound",
+        "limit_paths": ("numa_tile.pipeline_width",),
+    },
+    {
+        "name": "cpu_frequency_bound",
+        "limit_paths": ("numa_tile.cpu_clock_ghz",),
+    },
+    {
+        "name": "host_memory_capacity_bound",
+        "limit_paths": ("host.total_memory_gb",),
+    },
+    {
+        "name": "host_total_bandwidth_bound",
+        "limit_paths": ("derived.host_total_bandwidth_gb_s",),
+    },
+    {
+        "name": "cpu_cost_bound",
+        "limit_paths": ("cost.cpu_cost",),
+    },
+    {
+        "name": "memory_cost_bound",
+        "limit_paths": ("cost.memory_cost",),
+    },
+    {
+        "name": "ssd_cost_bound",
+        "limit_paths": ("cost.ssd_cost",),
+    },
+    {
+        "name": "total_cost_bound",
+        "limit_paths": ("derived.total_cost",),
+    },
+    {
+        "name": "core_mem_ratio",
+        "optional_constraints": ("core_mem_ratio",),
+    },
+    {
+        "name": "core_width_ratio",
+        "optional_constraints": ("core_width_ratio",),
+    },
+    {
+        "name": "single_core_compute_cap",
+        "optional_constraints": ("single_core_compute_cap",),
+    },
+)
+
 DEFAULT_CONSTRAINT_LIMITS: dict[str, dict[str, float]] = {
     "numa_tile.cpu_clock_ghz": {"min": 2.6, "max": 4.0},
     "numa_tile.l1d_kib_per_core": {"max": 128.0},
@@ -110,6 +297,13 @@ def default_constraint_spec() -> dict[str, Any]:
         "limits": copy.deepcopy(DEFAULT_CONSTRAINT_LIMITS),
         "optional": copy.deepcopy(DEFAULT_OPTIONAL_CONSTRAINTS),
     }
+
+
+def supported_design_parameter_metadata(path: str) -> dict[str, Any] | None:
+    metadata = DESIGN_PARAMETER_METADATA.get(str(path))
+    if metadata is None:
+        return None
+    return copy.deepcopy(metadata)
 
 
 def make_run_id(prefix: str) -> str:
