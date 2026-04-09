@@ -161,3 +161,25 @@ Validation run:
 Open risks:
 - The nested repository push to the external GitHub remote still depends on network access and remote permissions.
 - Future agents must honor both the parent `ORT` workflow and this nested repository workflow.
+
+### 2026-04-09 - Expand machine optimizer README with hardware parameter and CLI documentation
+
+Request summary:
+- Clarify which hardware parameters are currently involved in `machine_optimizer`.
+- Expand the isolated `machine_optimizer` README so it explains available subcommands, core inputs, and examples in plain language.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/machine_optimizer/README.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+
+Behavior changes:
+- Documented the current hardware parameter surface across `numa_tile`, `host`, `cost`, and derived constraint metrics.
+- Explained the intent and behavior of `validate-config`, `sweep`, `search`, `report`, and `run`.
+- Added concrete descriptions for `base_hardware`, `design_space`, `price_sheet`, runtime override flags, and common example commands.
+- Clarified which parameters are supported by the optimizer versus which ones are actively swept in the default example configuration.
+
+Validation run:
+- `git -C /data/qc/dlrm/ORT/CPU_Perf_Model diff --check`
+
+Open risks:
+- The README reflects the current v1 implementation surface. If future work extends candidate schemas, pricing rules, or the search pipeline, the documentation must be updated together with those contract changes.
