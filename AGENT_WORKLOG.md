@@ -1,0 +1,100 @@
+# Agent Worklog
+
+This file is the persistent handoff and change record for `/data/qc/dlrm/ORT/CPU_Perf_Model`.
+
+Future agents working in this repository must read this file before changing code.
+
+## Project Snapshot
+
+### Purpose
+
+`CPU_Perf_Model` is the self-contained ORT CPU performance-model delivery repository. It consolidates the end-to-end chain that used to be split across other directories:
+
+- dataset build / dataset reuse
+- analytical model train / frozen-parameter infer
+- single and classed MLP train / frozen-model infer
+- static pipeline evaluation
+- CPU single-only report generation
+
+### Main Components
+
+- `cli.py`
+  Unified entry point exposing `dataset`, `analytical`, `mlp`, `pipeline`, `report`, and `run`.
+- `cpu_perf_model/dataset_builder.py`
+  Builds or normalizes the dataset contract consumed by analytical and MLP stages.
+- `cpu_perf_model/analytical/`
+  Builds analytical features, runs grouped-holdout evaluation, and exports frozen deploy parameters.
+- `cpu_perf_model/single_fair.py` and `cpu_perf_model/train_mlp.py`
+  Train or run the fair single MLP path used by the single-only package.
+- `cpu_perf_model/classed/`
+  Builds classed datasets, trains grouped models, and merges classed inference outputs.
+- `cpu_perf_model/pipeline_runner.py`
+  Replays the static schedule and emits end-to-end combo metrics.
+- `cpu_perf_model/report_runner.py` and `cpu_perf_model/report_shared.py`
+  Generate tables, figures, summaries, manifests, and the CPU single-only draft.
+
+### Artifact Contract
+
+Default output roots live under `artifacts/latest/`:
+
+- `dataset_all_78910_nodrop`
+- `analytical_model`
+- `classed_mlp_with_analytical`
+- `single_mlp_fair`
+- `cpu_pipeline_eval`
+- `cpu_single_only_report`
+
+Generated artifacts are deployment outputs, not source. Do not commit them unless the user explicitly requests a checked-in snapshot.
+
+### Current Validation Status
+
+The repository has already been validated against the legacy target package:
+
+- target package:
+  `/data/qc/dlrm/ORT/static_pipeline_eval/artifacts/latest/chapter4_cpu_single_only_2`
+- validation package:
+  `/data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/cpu_single_only_report_validation`
+
+Known parity result:
+
+- file tree matches `80/80`
+- single-op fair single MLP metrics match exactly
+- end-to-end metrics match exactly
+- ablation and timeline core results match exactly
+- remaining diffs are limited to manifest/report path fields and the compacted OOD generalization reference schema
+
+### Workflow Conventions
+
+- Read this file before changing anything in this repository.
+- After every completed task, append a dated entry here.
+- Commit every completed task in the nested repository rooted at `/data/qc/dlrm/ORT/CPU_Perf_Model`.
+- When a task changes a reusable workflow, contract, or validation recipe, update or add a local skill under `.codex/skills/`.
+
+## Change History
+
+### 2026-04-09 - Establish nested repository workflow, worklog, and local skills
+
+Request summary:
+- Split `CPU_Perf_Model` into its own git-managed delivery repository.
+- Add a persistent local worklog that future agents must read first.
+- Create reusable local skills so important workflows are preserved inside the project.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENTS.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/.gitignore`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/.codex/skills/cpu-perf-model-workflow/SKILL.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/.codex/skills/cpu-perf-model-parity-validation/SKILL.md`
+
+Behavior changes:
+- Future agent tasks inside `CPU_Perf_Model` now have a repository-local workflow contract.
+- The repository now carries a persistent project snapshot plus change-history ledger.
+- Important recurring workflows now have dedicated local skills for implementation and parity validation.
+
+Validation run:
+- `git -C /data/qc/dlrm/ORT/CPU_Perf_Model diff --cached --check`
+- `python -m py_compile /data/qc/dlrm/ORT/CPU_Perf_Model/cli.py /data/qc/dlrm/ORT/CPU_Perf_Model/run_all_cpu_single_only.py /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/report_runner.py /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/report_shared.py`
+
+Open risks:
+- The nested repository push to the external GitHub remote still depends on network access and remote permissions.
+- Future agents must honor both the parent `ORT` workflow and this nested repository workflow.
