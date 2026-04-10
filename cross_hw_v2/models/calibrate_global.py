@@ -17,6 +17,7 @@ SEARCH_GRID = {
     "beta_ctrl": [0.5, 0.75, 1.0, 1.25, 1.5, 2.0],
     "beta_tile": [0.75, 1.0, 1.25, 1.5],
 }
+REGULARIZATION_WEIGHT = 0.12
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,15 @@ def _metric_score(actual: np.ndarray, pred: np.ndarray) -> float:
     denom = np.clip(actual, a_min=1e-9, a_max=None)
     ape = np.abs(pred - actual) / denom
     return float(np.mean(ape) + 0.25 * np.quantile(ape, 0.90))
+
+
+def _calibration_penalty(calibration: GlobalCalibration) -> float:
+    return REGULARIZATION_WEIGHT * float(
+        abs(np.log(max(calibration.beta_mem, 1e-9)))
+        + abs(np.log(max(calibration.beta_compute, 1e-9)))
+        + abs(np.log(max(calibration.beta_ctrl, 1e-9)))
+        + 0.5 * abs(np.log(max(calibration.beta_tile, 1e-9)))
+    )
 
 
 def _predict_with_signature(frame: pd.DataFrame, signature: dict[str, Any]) -> np.ndarray:
@@ -99,7 +109,7 @@ def calibrate_global_betas(
     params = ["beta_mem", "beta_compute", "beta_ctrl"] + (["beta_tile"] if include_beta_tile else [])
     best_signature = _with_calibration(signature, current)
     best_pred = _predict_with_signature(selected, best_signature)
-    best_score = _metric_score(actual, best_pred)
+    best_score = _metric_score(actual, best_pred) + _calibration_penalty(current)
 
     improved = True
     while improved:
@@ -115,7 +125,7 @@ def calibrate_global_betas(
                     beta_tile=current.beta_tile if name != "beta_tile" else candidate,
                 )
                 pred = _predict_with_signature(selected, _with_calibration(signature, trial))
-                score = _metric_score(actual, pred)
+                score = _metric_score(actual, pred) + _calibration_penalty(trial)
                 if score + 1e-12 < local_score:
                     local_best = candidate
                     local_score = score
@@ -135,4 +145,3 @@ def calibrate_global_betas(
         objective_score=best_score,
         row_count=int(len(selected)),
     )
-
