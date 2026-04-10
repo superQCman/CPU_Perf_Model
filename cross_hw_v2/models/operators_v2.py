@@ -21,6 +21,7 @@ from .service_curves import (
     bw_copy,
     bw_rand_line,
     bw_stream_rw,
+    latency_us_for_working_set,
     p_add,
     p_exp,
     p_gemm_sust,
@@ -85,6 +86,10 @@ def predict_reduce(row: pd.Series, signature: dict[str, Any], tree_factor: float
     tree_levels = max(math.ceil(math.log2(max(sample["threads"], 1.0))), 0)
     b_tree = sample["bytes_out"] * tree_levels * max(tree_factor, 0.0)
     bytes_total = sample["bytes_in"] + sample["bytes_out"] + b_tree
+    # Large reduction extent tends to lower sustained effective bandwidth even on
+    # otherwise stream-like kernels due to partial-sum traffic and poorer reuse.
+    extent_penalty = 1.0 + min(1.5, sample["reduce_extent"] / 2048.0)
+    bytes_total *= extent_penalty
     t_mem = _safe_div_time(bytes_total, bw_stream_rw(signature, int(max(bytes_total, 1.0)), int(sample["threads"])))
     t_comp = _safe_div_time(sample["add_count"], p_add(signature, int(max(bytes_total, 1.0)), int(sample["threads"])))
     sync_us = t_barrier(signature, int(sample["threads"]))
@@ -95,13 +100,22 @@ def predict_reduce(row: pd.Series, signature: dict[str, Any], tree_factor: float
 
 def predict_transpose(row: pd.Series, signature: dict[str, Any]) -> PredictionBreakdown:
     sample = transpose_sample(row)
+    threads = int(sample["threads"])
+    copy_bytes = sample["bytes_in"] + sample["bytes_out"]
+    copy_us = _safe_div_time(copy_bytes, bw_copy(signature, int(max(copy_bytes, 1.0)), threads))
+    output_dims = [int(dim) for dim in sample.get("output_dims", [])]
+    prefix_blocks = 1.0
+    if len(output_dims) > 1:
+        for dim in output_dims[:-1]:
+            prefix_blocks *= max(int(dim), 1)
+    suffix_block_bytes = float(output_dims[-1]) * float(sample.get("dtype_bytes", 4.0)) if output_dims else float(sample["bytes_out"])
     line_size = max(platform_line_size(signature), 1)
-    u_r = min(1.0, sample["contig_read_span"] / float(line_size))
-    u_w = min(1.0, sample["contig_write_span"] / float(line_size))
-    b_amp = sample["bytes_in"] / max(u_r, 1e-9) + sample["bytes_out"] / max(u_w, 1e-9)
-    mem_us = _safe_div_time(b_amp, bw_copy(signature, int(max(b_amp, 1.0)), int(sample["threads"])))
+    line_underfill = max(float(line_size) / max(min(suffix_block_bytes, float(line_size)), 1.0), 1.0)
+    stride_lat_us = latency_us_for_working_set(signature, max(suffix_block_bytes, float(line_size)))
+    stride_us = prefix_blocks * stride_lat_us * line_underfill * max(float(sample.get("moved_axes", 1.0)), 1.0) / max(float(threads), 1.0)
+    mem_us = copy_us + stride_us
     ctrl_us = t_runtime(signature, COPY_FAMILY, int(sample["threads"]))
-    return PredictionBreakdown(ctrl_us + mem_us, mem_us, 0.0, ctrl_us, 0.0, "Transpose", "line_amplification")
+    return PredictionBreakdown(ctrl_us + mem_us, mem_us, 0.0, ctrl_us, 0.0, "Transpose", "copy_plus_stride_proxy")
 
 
 def predict_concat(row: pd.Series, signature: dict[str, Any]) -> PredictionBreakdown:
@@ -177,4 +191,3 @@ def predict_row(row: pd.Series, signature: dict[str, Any], *, reduce_tree_factor
     if family in {"Add", "Mul", "Relu", "Sigmoid"}:
         return predict_elementwise(row, signature)
     return predict_meta(row, signature, mode=meta_mode)
-

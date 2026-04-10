@@ -665,3 +665,55 @@ Open risks:
 - The current `family_priors.py` implementation is intentionally rule-based / table-driven. It establishes the zero-shot plumbing, but cross-family accuracy still depends on broadening the family prior table and validating it on real multi-hardware datasets.
 - Real leave-one-hardware-out accuracy claims still require additional hardware groups; this implementation adds the protocol and stable grouping fields, but the current main dataset remains effectively single-hardware.
 - The uncertainty path currently uses engineering-grade interval propagation / Monte Carlo rather than a learned probabilistic meta-model; interval calibration should be revisited once multi-hardware evidence is available.
+
+### 2026-04-10 - Retry analytical v2 with targeted Gather / ReduceSum / Transpose fixes
+
+Request summary:
+- Re-try `cross_hw_v2` accuracy improvements on the real dataset at `/data/qc/dlrm/ORT/single_op_stage1_mlp/artifacts/latest/dataset_all_78910_nodrop`.
+- Only consider adopting the new path if its precision exceeds the currently used analytical model.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/service_curves.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/feature_extractors_v2.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/operators_v2.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+
+Behavior changes:
+- Fixed `bw_rand_line(...)` so it now uses `working_set_bytes` to choose cache-vs-DRAM latency instead of always using main-memory latency. This removes a systematic overestimate for cache-fit or partially cache-fit Gather accesses.
+- Added `latency_us_for_working_set(...)` to derive cache-level latency directly from the v2 hardware signature.
+- Reworked `Transpose` from the previous over-pessimistic dual-sided `line_amplification` approximation to a `copy_plus_stride_proxy` path:
+  - copy cost from `bw_copy(...)`
+  - stride cost from output-prefix block count, suffix block size, line underfill, moved-axis count, and cache-latency proxy
+- Extended transpose feature extraction with:
+  - `output_dims`
+  - `dtype_bytes`
+  - `moved_axes`
+- Added a reduction-extent-dependent memory-traffic penalty to `ReduceSum` so large reductions no longer systematically underpredict bandwidth cost.
+
+Validation run:
+- Static check:
+  - `python3 -m py_compile /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/service_curves.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/feature_extractors_v2.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/operators_v2.py`
+- Current analytical baseline reference from the checked-in artifact:
+  - `/data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/analytical_model/summary.json`
+  - grouped-holdout test summary:
+    - `weighted_family_mape = 0.21996788408389167`
+    - `duration_weighted_relative_error = 0.2172026687107646`
+- Real-dataset retry on the existing dataset `test` split:
+  - `python3 /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_zero_shot_eval.py --dataset-csv /data/qc/dlrm/ORT/single_op_stage1_mlp/artifacts/latest/dataset_all_78910_nodrop/dataset_full.csv --hardware-profile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/hardware_profile/kunpeng920_single_numa.yaml --split test --output-dir /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/cross_hw_v2_validation_dataset_all_78910_nodrop_retry/zero_shot_test`
+  - `python3 /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_few_shot_eval.py --dataset-csv /data/qc/dlrm/ORT/single_op_stage1_mlp/artifacts/latest/dataset_all_78910_nodrop/dataset_full.csv --hardware-profile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/hardware_profile/kunpeng920_single_numa.yaml --split test --k 16 --seed 42 --output-dir /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/cross_hw_v2_validation_dataset_all_78910_nodrop_retry/few_shot_k16_test`
+- Observed improvement versus the previous v2 retry baseline:
+  - zero-shot overall:
+    - `MAPE: 1.0473 -> 0.7115`
+    - `DWRE: 0.6854 -> 0.5649`
+  - few-shot `K=16` holdout:
+    - `MAPE: 0.8343 -> 0.6004`
+    - `DWRE: 0.8195 -> 0.4694`
+  - family-level MAPE improvements:
+    - `Transpose: 6.4346 -> 0.5178` in zero-shot, `3.1982 -> 0.4542` in few-shot
+    - `ReduceSum: 0.6620 -> 0.4152` in zero-shot, `0.8122 -> 0.2824` in few-shot
+    - `Gather: 0.7884 -> 0.7556` in zero-shot, `0.7511 -> 0.6487` in few-shot
+
+Open risks:
+- These targeted fixes materially improved v2, but they still do not beat the current analytical mainline baseline. Even after the retry, `cross_hw_v2` remains far above the checked-in analytical grouped-holdout reference (`~0.60-0.71` on the currently rerun split versus `~0.22` for the current analytical artifact on its grouped-holdout test).
+- `Meta` remains weak because runtime-only control modeling is still too coarse.
+- `MatMul` is still unstable under global beta calibration; the retry improved overall error, but some families such as `MatMul` can worsen under the new calibrated optimum.

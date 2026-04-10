@@ -68,6 +68,31 @@ def platform_line_size(signature: dict[str, Any]) -> int:
     return int(signature.get("z_spec", {}).get("platform", {}).get("line_size_bytes", 64))
 
 
+def latency_us_for_working_set(signature: dict[str, Any], working_set_bytes: float) -> float:
+    spec = signature.get("z_spec", {}) or {}
+    platform = spec.get("platform", {}) or {}
+    cache = spec.get("cache", {}) or {}
+    memory = spec.get("memory", {}) or {}
+    cpu_freq_hz = max(float(platform.get("cpu_freq_hz", 2.6e9)), 1e-9)
+    ws = max(float(working_set_bytes), 0.0)
+
+    l1_size = float(cache.get("l1d_size_bytes", 64 * 1024))
+    l2_size = float(cache.get("l2_size_bytes", 512 * 1024))
+    l3_size = float(cache.get("l3_size_bytes", 24 * 1024 * 1024))
+    l1_cycles = float(cache.get("l1d_lat_cycles", 4.0))
+    l2_cycles = float(cache.get("l2_lat_cycles", 12.0))
+    l3_cycles = float(cache.get("l3_lat_cycles", 40.0))
+    mem_ns = float(memory.get("latency_ns", 90.0))
+
+    if ws <= max(l1_size, 1.0):
+        return l1_cycles / cpu_freq_hz * 1e6
+    if ws <= max(l2_size, 1.0):
+        return l2_cycles / cpu_freq_hz * 1e6
+    if ws <= max(l3_size, 1.0):
+        return l3_cycles / cpu_freq_hz * 1e6
+    return mem_ns / 1000.0
+
+
 def tile_guess(signature: dict[str, Any]) -> dict[str, int]:
     tile = signature.get("family_prior", {}).get("tile_guess", {}) or {}
     return {
@@ -116,7 +141,7 @@ def bw_rand_line(signature: dict[str, Any], working_set_bytes: int, threads: int
     spec = signature["z_spec"]
     prior = signature["family_prior"]
     line_size = float(spec["platform"]["line_size_bytes"])
-    latency_s = max(float(spec["memory"]["latency_ns"]) * 1e-9, 1e-9)
+    latency_s = max(latency_us_for_working_set(signature, working_set_bytes) * 1e-6, 1e-9)
     mlp = max(float(threads), 1.0) * float(prior["rand_bw_fraction"]) * max(float(prior["rand_threads_sat"]), 1.0)
     base_bw = line_size * mlp / latency_s
     cap = float(signature["spec_derived"]["bw_mem_theoretical_bytes_s"]) * float(prior["rand_bw_fraction"])

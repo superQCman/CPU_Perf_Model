@@ -204,11 +204,15 @@ def transpose_sample(row: pd.Series) -> dict[str, float]:
         if input_axis < len(inv_perm):
             inv_perm[input_axis] = output_axis
     dtype_bytes = dtype_size(str(output_entry.get("dtype", input_entry.get("dtype", "float32"))))
+    moved_axes = sum(1 for index, axis in enumerate(perm or list(range(rank))) if axis != index)
     return {
         "bytes_in": float(sum(entry_num_bytes(entry) for entry in inputs)),
         "bytes_out": float(sum(entry_num_bytes(entry) for entry in outputs)),
         "contig_read_span": _contiguous_span_from_perm(input_shape, perm or list(range(rank)), dtype_bytes),
         "contig_write_span": _contiguous_span_from_perm(output_shape, inv_perm or list(range(rank)), dtype_bytes),
+        "output_dims": output_shape,
+        "dtype_bytes": float(dtype_bytes),
+        "moved_axes": float(max(moved_axes, 1)),
         "threads": max(_safe_float(row.get("num_threads"), 1.0), 1.0),
     }
 
