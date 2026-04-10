@@ -249,3 +249,184 @@ def resolve_family_prior(family: FamilyInfo) -> dict[str, Any]:
         ]
     )
     return {"family_key": fallback_key, **DEFAULT_PRIOR}
+
+
+def _legacy_search_spec(
+    *,
+    center: float,
+    lower: float,
+    upper: float,
+    transform: str,
+    rationale: str,
+    affected_ops: list[str],
+) -> dict[str, Any]:
+    return {
+        "path": ("legacy_proxy",),
+        "center": float(center),
+        "lower": float(lower),
+        "upper": float(upper),
+        "transform": str(transform),
+        "rationale": str(rationale),
+        "affected_ops": [str(op) for op in affected_ops],
+    }
+
+
+def onboarding_search_space(num_cores: int) -> dict[str, dict[str, Any]]:
+    legacy = DEFAULT_PRIOR.get("legacy_proxy", {}) or {}
+    max_threads = max(int(num_cores), 1)
+    reduce_threads_hi = max(3.0, min(float(max_threads), 8.0))
+    relu_threads_hi = max(4.0, min(float(max_threads), 12.0))
+    return {
+        "rho_copy_inf": _legacy_search_spec(
+            center=float(legacy.get("rho_copy_inf", 0.18)),
+            lower=0.08,
+            upper=0.22,
+            transform="linear",
+            rationale="copy-like sustained bandwidth fraction should stay well below peak BW but above tiny-transfer issue floor",
+            affected_ops=["Concat", "Transpose", "ReduceSum"],
+        ),
+        "tau_dispatch": _legacy_search_spec(
+            center=float(legacy.get("tau_dispatch", 20.0)),
+            lower=2.0,
+            upper=24.0,
+            transform="linear",
+            rationale="small-copy/control launch cost is expected to remain in a low-double-digit microsecond band on CPU runtime paths",
+            affected_ops=["Concat"],
+        ),
+        "reduce_threads_sat": _legacy_search_spec(
+            center=float(legacy.get("reduce_threads_sat", 4.0)),
+            lower=1.5,
+            upper=reduce_threads_hi,
+            transform="linear",
+            rationale="tree-reduction memory scaling usually saturates well before full core count",
+            affected_ops=["ReduceSum"],
+        ),
+        "reduce_mem_gain": _legacy_search_spec(
+            center=float(legacy.get("reduce_mem_gain", 1.0)),
+            lower=0.9,
+            upper=1.3,
+            transform="linear",
+            rationale="reduction-specific memory amplification is a mild multiplicative correction around the copy proxy",
+            affected_ops=["ReduceSum"],
+        ),
+        "relu_threads_sat": _legacy_search_spec(
+            center=float(legacy.get("relu_threads_sat", 8.0)),
+            lower=2.0,
+            upper=relu_threads_hi,
+            transform="linear",
+            rationale="light elementwise bandwidth scaling normally saturates at a moderate thread count rather than at all cores",
+            affected_ops=["Relu"],
+        ),
+        "relu_bw_gain": _legacy_search_spec(
+            center=float(legacy.get("relu_bw_gain", 1.0)),
+            lower=0.8,
+            upper=1.8,
+            transform="linear",
+            rationale="relu-specific memory inflation adjusts the stream proxy without changing its order of magnitude",
+            affected_ops=["Relu"],
+        ),
+        "rho_relu_inf": _legacy_search_spec(
+            center=float(legacy.get("rho_relu_inf", 0.02)),
+            lower=0.02,
+            upper=0.30,
+            transform="linear",
+            rationale="relu effective bandwidth fraction stays between a conservative stream floor and a near-copy upper envelope",
+            affected_ops=["Relu"],
+        ),
+        "tau_relu_start": _legacy_search_spec(
+            center=float(legacy.get("tau_relu_start", 0.0)),
+            lower=0.0,
+            upper=4.0,
+            transform="linear",
+            rationale="relu startup latency is a short microsecond-scale penalty for small tensors",
+            affected_ops=["Relu"],
+        ),
+        "rho_sigmoid_inf": _legacy_search_spec(
+            center=float(legacy.get("rho_sigmoid_inf", 0.04)),
+            lower=0.005,
+            upper=0.08,
+            transform="log",
+            rationale="sigmoid memory-side effective bandwidth fraction is small but strictly positive because compute and control dominate",
+            affected_ops=["Sigmoid"],
+        ),
+        "rho_sigmoid_compute": _legacy_search_spec(
+            center=float(legacy.get("rho_sigmoid_compute", 1e-4)),
+            lower=5e-5,
+            upper=8e-3,
+            transform="log",
+            rationale="sigmoid compute efficiency for this proxy remains a small fraction of scalarized peak throughput",
+            affected_ops=["Sigmoid"],
+        ),
+        "sigmoid_total_scale": _legacy_search_spec(
+            center=float(legacy.get("sigmoid_total_scale", 1.0)),
+            lower=0.5,
+            upper=1.2,
+            transform="linear",
+            rationale="sigmoid end-to-end inflation stays near unity and acts only as a modest total-time correction",
+            affected_ops=["Sigmoid"],
+        ),
+        "concat_total_scale": _legacy_search_spec(
+            center=float(legacy.get("concat_total_scale", 1.0)),
+            lower=0.8,
+            upper=1.4,
+            transform="linear",
+            rationale="concat total-time inflation captures stable control overhead around the copy proxy without changing asymptotic regime",
+            affected_ops=["Concat"],
+        ),
+        "meta_base_scale": _legacy_search_spec(
+            center=float(legacy.get("meta_base_scale", 1.0)),
+            lower=0.6,
+            upper=1.2,
+            transform="linear",
+            rationale="meta-op floor scaling should remain close to the measured node-aware base floor",
+            affected_ops=["Meta"],
+        ),
+        "meta_thread_ratio_gain": _legacy_search_spec(
+            center=float(legacy.get("meta_thread_ratio_gain", 0.0)),
+            lower=0.0,
+            upper=3.0,
+            transform="linear",
+            rationale="meta-op thread-ratio gain models moderate control inflation with active-thread ratio",
+            affected_ops=["Meta"],
+        ),
+        "m_stride": _legacy_search_spec(
+            center=float(legacy.get("m_stride", 8.0)),
+            lower=0.02,
+            upper=0.5,
+            transform="linear",
+            rationale="transpose stride proxy converts prefix-block count into an effective latency scale and should stay in a narrow positive range",
+            affected_ops=["Transpose"],
+        ),
+        "M50": _legacy_search_spec(
+            center=float(legacy.get("M50", 32.0)),
+            lower=32.0,
+            upper=192.0,
+            transform="linear",
+            rationale="gemm M saturation should stay within a modest tile-like knee rather than span full matrix dimensions",
+            affected_ops=["Gemm"],
+        ),
+        "N50": _legacy_search_spec(
+            center=float(legacy.get("N50", 0.0)),
+            lower=0.0,
+            upper=32.0,
+            transform="linear",
+            rationale="gemm N saturation knee remains close to a microkernel tile width",
+            affected_ops=["Gemm"],
+        ),
+        "K50": _legacy_search_spec(
+            center=float(legacy.get("K50", 64.0)),
+            lower=16.0,
+            upper=96.0,
+            transform="linear",
+            rationale="gemm K saturation knee remains in a cache-tile-sized band",
+            affected_ops=["Gemm"],
+        ),
+        "rho_tiny_inf": _legacy_search_spec(
+            center=float(legacy.get("rho_tiny_inf", 0.30)),
+            lower=0.12,
+            upper=0.35,
+            transform="linear",
+            rationale="tiny matmul sustained utilization is lower than large gemm but still bounded away from zero",
+            affected_ops=["MatMul"],
+        ),
+    }

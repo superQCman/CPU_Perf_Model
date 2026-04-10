@@ -15,10 +15,12 @@
 - `scripts/run_leave_one_hardware_out.py`
 - `scripts/run_graph_eval.py`
 - `scripts/validate_zero_shot_contract.py`
+- `scripts/run_family_onboarding_eval.py`
 
 补充文档：
 
 - `ANALYTICAL_V2_IMPLEMENTATION_AND_ZERO_SHOT_VALIDATION.md`
+- `FAMILY_PRIOR_ONBOARDING_VALIDATION.md`
 
 最小 zero-shot 示例：
 
@@ -43,3 +45,4 @@ python ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_few_shot_eval.py \
 
 - `run_zero_shot_eval.py` 现在是严格 `spec_only` 路线，不接受 measured override。
 - 如果提供真机微基准汇总结果，只能走非 zero-shot 路线，例如 `build_hw_signature.py --measured-override ...` 或 few-shot / uncertainty 分析路径。
+- 如果是新的 hardware family，希望把 family prior 从 generic bootstrap 搜到新的冻结 entry，请走 `run_family_onboarding_eval.py`。

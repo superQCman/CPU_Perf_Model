@@ -13,6 +13,10 @@
 
 本文档只整理 `Analytical model v2` 的实现流程、zero-shot 逻辑、验证结果和边界。
 
+如果需要看“family prior 不再直接手填固定点，而是由 `range + bounded search onboarding` 构造”的验证，请看：
+
+- `FAMILY_PRIOR_ONBOARDING_VALIDATION.md`
+
 ## 2. Zero-Shot 的严格定义
 
 在本仓库里，`zero-shot` 不是一句泛泛的口号，而是一个明确的执行合同：
@@ -397,4 +401,3 @@ zero-shot 仍然依赖：
 - `cross_hw_v2/models/operators_v2.py`
 - `cross_hw_v2/scripts/run_zero_shot_eval.py`
 - `cross_hw_v2/scripts/validate_zero_shot_contract.py`
-

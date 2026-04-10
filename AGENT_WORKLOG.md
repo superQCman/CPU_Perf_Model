@@ -970,3 +970,68 @@ Open risks:
   - current proof is that deployment-time zero-shot on the covered family does not require target-machine fitting
   - current proof is not that every future hardware family will reach the same accuracy without additional family-prior work
 - The current documentation is intentionally explicit that offline family-prior construction and deployment-time target-machine fitting are different concepts; future writeups must preserve that distinction or they will overclaim.
+
+## 2026-04-10 - Validate bounded family-prior onboarding as the portable alternative to a fixed prior table
+
+Request summary:
+- Validate the proposed scheme where family priors are no longer justified only as fixed constants.
+- Add a bounded-search onboarding workflow that starts from a generic bootstrap prior, searches within theory/experience-derived ranges, freezes a family prior once, and then deploys zero-shot on held-out rows.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/family_priors.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/family_onboarding.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_family_onboarding_eval.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/FAMILY_PRIOR_ONBOARDING_VALIDATION.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/ANALYTICAL_V2_IMPLEMENTATION_AND_ZERO_SHOT_VALIDATION.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/README.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+
+Behavior changes:
+- Added explicit bounded-search metadata for the family-prior parameters that currently dominate `operators_v2.py`:
+  - each onboarding parameter now has a `center`, `lower`, `upper`, `transform`, `rationale`, and `affected_ops`
+  - the search-space definition lives next to the prior table in `family_priors.py`
+- Added `family_onboarding.py`, which implements:
+  - generic-bootstrap signature construction
+  - structured onboarding-row selection by `op_type`
+  - bounded random search plus coordinate refinement
+  - frozen family-prior export after onboarding
+- Added `run_family_onboarding_eval.py`, a reproducible validation entry point for:
+  - `generic bootstrap -> bounded onboarding search -> frozen prior -> held-out deployment eval`
+- Added `FAMILY_PRIOR_ONBOARDING_VALIDATION.md` to document:
+  - why a fixed prior table is not portable enough by itself
+  - how bounded onboarding differs from strict cold-start zero-shot
+  - how much accuracy can be recovered from generic bootstrap on the current family
+- Updated the zero-shot design note and README so they now explicitly distinguish:
+  - strict `spec_only` deployment-time zero-shot
+  - offline family onboarding for a new hardware family
+
+Validation run:
+- Static checks:
+  - `python -m py_compile /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/family_priors.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/family_onboarding.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_family_onboarding_eval.py`
+  - `git -C /data/qc/dlrm/ORT/CPU_Perf_Model diff --check`
+- Family onboarding validation on the backfilled real dataset:
+  - `python /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_family_onboarding_eval.py --dataset-csv /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/cross_hw_v2_backfill/dataset_all_78910_nodrop_expected.csv --hardware-profile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/hardware_profile/kunpeng920_single_numa.yaml --output-dir /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/cross_hw_v2_family_onboarding_validation_kunpeng920`
+  - observed:
+    - generic bootstrap cold-start test:
+      - `MAPE = 1.9224`
+      - `DWRE = 0.2148`
+    - bounded onboarding after `112` structured train rows:
+      - held-out test `MAPE = 0.1942`
+      - held-out test `DWRE = 0.1147`
+    - reference hard-coded family prior on the same dataset remained:
+      - `MAPE = 0.1874`
+      - `DWRE = 0.1138`
+
+Outcome:
+- The portability story is now materially stronger than “we hand-picked a fixed family prior table.”
+- On the current Kunpeng-920-backed dataset, a once-per-family bounded onboarding search can recover almost all of the accuracy of the existing hand-tuned family prior:
+  - test MAPE gap to the current best hard-coded prior is only about `0.0068`
+- This supports the intended operational split:
+  - new family or major microarchitecture change:
+    - run bounded family onboarding once
+  - same family with only spec changes:
+    - update `spec_derived`, optionally micro-tune `beta_*`, but do not rebuild the whole family prior
+
+Open risks:
+- This validation is still single-family. It demonstrates that bounded onboarding can recover the current family prior from a generic bootstrap on held-out rows, but it is not yet a multi-family LOHO proof.
+- The current onboarding space intentionally targets the subset of prior parameters that materially affect `operators_v2.py` today. If the predictor formulas change substantially, the onboarding parameter set and rationale table must be refreshed alongside them.
