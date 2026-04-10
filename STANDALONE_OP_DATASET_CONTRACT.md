@@ -42,6 +42,11 @@ standalone 参数范围不再写死在 Python 中，默认配置放在：
 
 - `ORT/CPU_Perf_Model/configs/standalone_op_sweep.default.json`
 
+如果想直接使用更激进的高泛化预设，可用：
+
+- `ORT/CPU_Perf_Model/configs/standalone_op_sweep.generalization_strong.yaml`
+- `ORT/CPU_Perf_Model/examples/run_standalone_generalization_strong.sh`
+
 `cli.py standalone` 支持：
 
 - `--sweep-config <path>`
@@ -55,8 +60,19 @@ standalone 参数范围不再写死在 Python 中，默认配置放在：
 推荐做法是：
 
 1. 保留仓库里的默认 JSON 作为基线。
-2. 按实验需要写一个只覆盖部分算子的 override YAML/JSON。
-3. 运行时通过 `--sweep-config` 传入，runner 会先加载默认配置，再做递归覆盖。
+2. 高泛化训练直接切到 `generalization_strong.yaml`。
+3. 再按实验需要写一个只覆盖部分算子的 override YAML/JSON。
+4. 运行时通过 `--sweep-config` 传入，runner 会先加载默认配置，再做递归覆盖。
+
+`generalization_strong.yaml` 相比默认配置，主要增强了：
+
+- `Add/Mul`: 更多 rank 和 broadcast pattern
+- `Relu/Sigmoid/Shape`: 更多 tensor 尺寸层级，覆盖更宽 working set
+- `MatMul/Gemm`: 增加 square / skinny / tall / wide 多种矩阵形状
+- `Concat/Transpose`: 增加更多 axis 和 layout pattern
+- `Flatten/Reshape/Unsqueeze`: 增加更多结构变换模式
+- `ReduceSum`: 增加更多 axis 组合和 `keepdims` 变化
+- `Gather`: 扩大 `table_size / dim / batch_size / lookup_count` 的笛卡尔覆盖
 
 例如，只想扩 `Gather` 和 `MatMul` 的范围，可以写：
 
@@ -93,6 +109,20 @@ python ORT/CPU_Perf_Model/cli.py standalone \
   --max-combos-per-op 64 \
   --dataset-output-dir ORT/CPU_Perf_Model/artifacts/latest/standalone_dataset_custom
 ```
+
+如果你当前目标就是尽快构建一套“别人不容易挑 coverage 毛病”的训练集，建议直接跑仓库里现成的高泛化脚本：
+
+```bash
+bash ORT/CPU_Perf_Model/examples/run_standalone_generalization_strong.sh
+```
+
+它默认会使用：
+
+- `configs/standalone_op_sweep.generalization_strong.yaml`
+- `--thread-values 1,2,4,8,16`
+- `--max-combos-per-op 96`
+- `--warmup-runs 2`
+- `--num-batches 5`
 
 ## Manifest Schema
 

@@ -389,3 +389,46 @@ Validation run:
 Open risks:
 - The current merge policy replaces whole lists rather than appending to them; this keeps overrides predictable, but large incremental extensions still require restating the full list for the field being replaced.
 - JSON is dependency-free and now the default format; YAML overrides depend on `PyYAML` being available in the runtime environment.
+
+### 2026-04-10 - Add strong-generalization standalone sweep preset and run script
+
+Request summary:
+- Create a more aggressive standalone sweep preset aimed at reducing obvious coverage gaps before MLP training.
+- Provide a ready-to-run script so the stronger preset can be executed directly without reassembling the CLI by hand.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/configs/standalone_op_sweep.generalization_strong.yaml`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/examples/run_standalone_generalization_strong.sh`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/STANDALONE_OP_DATASET_CONTRACT.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+
+Behavior changes:
+- Added a new high-coverage standalone preset at `configs/standalone_op_sweep.generalization_strong.yaml`.
+- Expanded per-op coverage in that preset across:
+  - more tensor ranks
+  - more broadcast patterns
+  - more matrix-shape regimes for `MatMul` / `Gemm`
+  - more concat / transpose / reshape / flatten / unsqueeze structural patterns
+  - more reduction-axis combinations
+  - larger `Gather` table and lookup-size regimes
+- Added `examples/run_standalone_generalization_strong.sh` as a one-command entry point for the stronger preset.
+- The run script defaults to:
+  - `--ops all`
+  - `--sweep-config configs/standalone_op_sweep.generalization_strong.yaml`
+  - `--thread-values 1,2,4,8,16`
+  - `--max-combos-per-op 96`
+  - `--warmup-runs 2`
+  - `--num-batches 5`
+- Updated the standalone contract doc to recommend the strong preset when the goal is to build a training set with fewer obvious coverage objections.
+
+Validation run:
+- `bash -n /data/qc/dlrm/ORT/CPU_Perf_Model/examples/run_standalone_generalization_strong.sh`
+- `git -C /data/qc/dlrm/ORT/CPU_Perf_Model diff --check`
+- Strong-preset direct smoke test:
+  - `conda run -n ort python /data/qc/dlrm/ORT/CPU_Perf_Model/cli.py standalone --output-root /tmp/cpu_perf_model_strong_smoke --ops Add Gather ReduceSum Gemm --sweep-config /data/qc/dlrm/ORT/CPU_Perf_Model/configs/standalone_op_sweep.generalization_strong.yaml --thread-values 1 --max-combos-per-op 2 --warmup-runs 1 --num-batches 3 --dataset-output-dir /tmp/cpu_perf_model_strong_dataset`
+- Strong-preset script smoke test:
+  - `bash /data/qc/dlrm/ORT/CPU_Perf_Model/examples/run_standalone_generalization_strong.sh /tmp/cpu_perf_model_strong_script_out /tmp/cpu_perf_model_strong_script_dataset --ops Add Gather --thread-values 1 --max-combos-per-op 1 --warmup-runs 1 --num-batches 3`
+
+Open risks:
+- This preset meaningfully widens the support domain, but it still cannot guarantee freedom from criticism if future reviewers expect feature dimensions that are not currently represented in the model contract, such as explicit index-locality features for `Gather`.
+- The stronger preset is intentionally more expensive; the default script settings are appropriate for a serious data build, not for quick smoke testing.
