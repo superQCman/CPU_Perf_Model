@@ -41,6 +41,7 @@ from cpu_perf_model.single_fair import (
     train_fair_single_model,
 )
 from cpu_perf_model.standalone_sweep import DEFAULT_OPS as STANDALONE_DEFAULT_OPS
+from cpu_perf_model.standalone_sweep import DEFAULT_STANDALONE_SWEEP_CONFIG_PATH
 from cpu_perf_model.standalone_sweep import run_standalone_sweep
 
 CLASSED_DEFAULT_HIDDEN_LAYERS = "128,128,128,128,128"
@@ -400,6 +401,7 @@ def _run_standalone_from_args(args: argparse.Namespace) -> dict[str, Any]:
         output_root=Path(args.output_root),
         requested_ops=list(args.ops or ["all"]),
         thread_values=_parse_thread_values(args.thread_values),
+        sweep_config_path=Path(args.sweep_config) if args.sweep_config else None,
         max_combos_per_op=args.max_combos_per_op,
         warmup_runs=args.warmup_runs,
         num_batches=args.num_batches,
@@ -585,6 +587,14 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Subset of ops to generate. Default covers all: {', '.join(STANDALONE_DEFAULT_OPS)}",
     )
     standalone_parser.add_argument("--thread-values", default="1,2,4,8")
+    standalone_parser.add_argument(
+        "--sweep-config",
+        default="",
+        help=(
+            "Optional JSON/YAML override for per-op standalone sweep ranges. "
+            f"Defaults to {DEFAULT_STANDALONE_SWEEP_CONFIG_PATH}"
+        ),
+    )
     standalone_parser.add_argument("--max-combos-per-op", type=int, default=32)
     standalone_parser.add_argument("--warmup-runs", type=int, default=2)
     standalone_parser.add_argument("--num-batches", type=int, default=5)

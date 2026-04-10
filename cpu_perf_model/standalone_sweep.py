@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import copy
 import json
 import shutil
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from typing import Any
 import numpy as np
 
 from .dataset_builder import DEFAULT_SPLIT_RATIOS, build_dataset
+from .paths import PROJECT_ROOT
 
 
 DTYPE_TO_TENSOR_PROTO = {
@@ -48,6 +50,8 @@ DEFAULT_OPS = (
     "ReduceSum",
     "Gather",
 )
+
+DEFAULT_STANDALONE_SWEEP_CONFIG_PATH = PROJECT_ROOT / "configs" / "standalone_op_sweep.default.json"
 
 
 @dataclass(frozen=True)
@@ -179,15 +183,93 @@ def _placeholder_arch_metadata() -> tuple[str, str, str]:
     return ("standalone", "standalone", "standalone")
 
 
-def generate_add_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+def _import_yaml() -> Any:
+    try:
+        import yaml
+    except ImportError as exc:
+        raise ImportError("PyYAML is required to load YAML standalone sweep configs") from exc
+    return yaml
+
+
+def _load_structured_config(path: Path) -> dict[str, Any]:
+    suffix = path.suffix.lower()
+    text = path.read_text(encoding="utf-8")
+    if suffix == ".json":
+        data = json.loads(text)
+    elif suffix in {".yaml", ".yml"}:
+        yaml = _import_yaml()
+        data = yaml.safe_load(text)
+    else:
+        raise ValueError(f"Unsupported standalone sweep config format: {path}")
+    if not isinstance(data, dict):
+        raise ValueError(f"Standalone sweep config must be a mapping: {path}")
+    return data
+
+
+def _deep_merge(base: Any, override: Any) -> Any:
+    if isinstance(base, dict) and isinstance(override, dict):
+        merged = {key: copy.deepcopy(value) for key, value in base.items()}
+        for key, value in override.items():
+            if key in merged:
+                merged[key] = _deep_merge(merged[key], value)
+            else:
+                merged[key] = copy.deepcopy(value)
+        return merged
+    return copy.deepcopy(override)
+
+
+def _shape_tuple(values: Any, *, field_name: str) -> tuple[int, ...]:
+    if not isinstance(values, (list, tuple)) or not values:
+        raise ValueError(f"{field_name} must be a non-empty list of integers")
+    return tuple(int(item) for item in values)
+
+
+def _int_list(values: Any, *, field_name: str) -> list[int]:
+    if not isinstance(values, (list, tuple)) or not values:
+        raise ValueError(f"{field_name} must be a non-empty list of integers")
+    return [int(item) for item in values]
+
+
+def _list_of_dicts(config: dict[str, Any], key: str, *, op_type: str) -> list[dict[str, Any]]:
+    values = config.get(key)
+    if not isinstance(values, list) or not values or not all(isinstance(item, dict) for item in values):
+        raise ValueError(f"{op_type} config field {key!r} must be a non-empty list of mappings")
+    return values
+
+
+def _int_values(config: dict[str, Any], key: str, *, op_type: str) -> list[int]:
+    return _int_list(config.get(key), field_name=f"{op_type}.{key}")
+
+
+def _shape_values(config: dict[str, Any], key: str, *, op_type: str) -> list[tuple[int, ...]]:
+    values = config.get(key)
+    if not isinstance(values, list) or not values:
+        raise ValueError(f"{op_type} config field {key!r} must be a non-empty list")
+    return [_shape_tuple(item, field_name=f"{op_type}.{key}") for item in values]
+
+
+def load_standalone_sweep_config(config_path: Path | None) -> tuple[Path, dict[str, Any]]:
+    default_path = DEFAULT_STANDALONE_SWEEP_CONFIG_PATH.resolve()
+    config = _load_structured_config(default_path)
+    if config_path is not None:
+        override_path = config_path.resolve()
+        config = _deep_merge(config, _load_structured_config(override_path))
+        resolved_path = override_path
+    else:
+        resolved_path = default_path
+
+    ops_config = config.get("ops")
+    if not isinstance(ops_config, dict) or not ops_config:
+        raise ValueError("Standalone sweep config must define a non-empty top-level 'ops' mapping")
+    return resolved_path, config
+
+
+def generate_add_cases(thread_values: list[int], op_config: dict[str, Any]) -> list[StandaloneOpCase]:
     cases: list[StandaloneOpCase] = []
-    shape_pairs = [
-        ((128, 64), (128, 64)),
-        ((256, 128), (1, 128)),
-        ((64, 32, 16), (1, 32, 16)),
-        ((32, 16, 8, 4), (1, 16, 1, 4)),
-    ]
-    for (shape, rhs), threads in product(shape_pairs, thread_values):
+    shape_pairs = _list_of_dicts(op_config, "shape_pairs", op_type="Add")
+    for pair_config, threads in product(shape_pairs, thread_values):
+        shape = _shape_tuple(pair_config.get("lhs_shape"), field_name="Add.shape_pairs[].lhs_shape")
+        rhs = _shape_tuple(pair_config.get("rhs_shape"), field_name="Add.shape_pairs[].rhs_shape")
         params = {"b": shape[0], "i": shape[-1], "r": len(shape), "t": threads}
         combo = combo_name("Add", params)
         lhs_name = "lhs"
@@ -221,15 +303,12 @@ def generate_add_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
     return cases
 
 
-def generate_mul_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+def generate_mul_cases(thread_values: list[int], op_config: dict[str, Any]) -> list[StandaloneOpCase]:
     cases: list[StandaloneOpCase] = []
-    shape_pairs = [
-        ((128, 64), (128, 64)),
-        ((256, 128), (1, 128)),
-        ((64, 32, 16), (1, 32, 16)),
-        ((32, 16, 8, 4), (1, 16, 1, 4)),
-    ]
-    for (shape, rhs), threads in product(shape_pairs, thread_values):
+    shape_pairs = _list_of_dicts(op_config, "shape_pairs", op_type="Mul")
+    for pair_config, threads in product(shape_pairs, thread_values):
+        shape = _shape_tuple(pair_config.get("lhs_shape"), field_name="Mul.shape_pairs[].lhs_shape")
+        rhs = _shape_tuple(pair_config.get("rhs_shape"), field_name="Mul.shape_pairs[].rhs_shape")
         output_shape = np.broadcast_shapes(shape, rhs)
         params = {"b": shape[0], "i": shape[-1], "r": len(shape), "t": threads}
         combo = combo_name("Mul", params)
@@ -261,9 +340,9 @@ def generate_mul_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
     return cases
 
 
-def generate_unary_cases(op_type: str, thread_values: list[int]) -> list[StandaloneOpCase]:
+def generate_unary_cases(op_type: str, thread_values: list[int], op_config: dict[str, Any]) -> list[StandaloneOpCase]:
     cases: list[StandaloneOpCase] = []
-    shapes = [(128, 64), (256, 128), (64, 32, 16), (32, 16, 8, 4)]
+    shapes = _shape_values(op_config, "shapes", op_type=op_type)
     for shape, threads in product(shapes, thread_values):
         params = {"b": shape[0], "i": shape[-1], "r": len(shape), "t": threads}
         combo = combo_name(op_type, params)
@@ -289,15 +368,13 @@ def generate_unary_cases(op_type: str, thread_values: list[int]) -> list[Standal
     return cases
 
 
-def generate_matmul_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+def generate_matmul_cases(thread_values: list[int], op_config: dict[str, Any]) -> list[StandaloneOpCase]:
     cases: list[StandaloneOpCase] = []
-    dims = [
-        (128, 64, 32),
-        (256, 128, 64),
-        (512, 256, 128),
-        (1024, 64, 256),
-    ]
-    for (m, k, n), threads in product(dims, thread_values):
+    dims = _list_of_dicts(op_config, "dims", op_type="MatMul")
+    for dim_config, threads in product(dims, thread_values):
+        m = int(dim_config.get("m"))
+        k = int(dim_config.get("k"))
+        n = int(dim_config.get("n"))
         params = {"m": m, "k": k, "n": n, "t": threads}
         combo = combo_name("MatMul", params)
         cases.append(
@@ -328,16 +405,14 @@ def generate_matmul_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
     return cases
 
 
-def generate_gemm_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+def generate_gemm_cases(thread_values: list[int], op_config: dict[str, Any]) -> list[StandaloneOpCase]:
     cases: list[StandaloneOpCase] = []
-    dims = [
-        (128, 64, 32),
-        (256, 128, 64),
-        (512, 256, 128),
-        (1024, 64, 256),
-    ]
-    transb_values = [0, 1]
-    for (m, k, n), transb, threads in product(dims, transb_values, thread_values):
+    dims = _list_of_dicts(op_config, "dims", op_type="Gemm")
+    transb_values = _int_values(op_config, "transb_values", op_type="Gemm")
+    for dim_config, transb, threads in product(dims, transb_values, thread_values):
+        m = int(dim_config.get("m"))
+        k = int(dim_config.get("k"))
+        n = int(dim_config.get("n"))
         b_shape = (n, k) if transb else (k, n)
         bias = np.ones((n,), dtype=np.float32)
         params = {"m": m, "k": k, "n": n, "tb": transb, "t": threads}
@@ -370,16 +445,14 @@ def generate_gemm_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
     return cases
 
 
-def generate_concat_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+def generate_concat_cases(thread_values: list[int], op_config: dict[str, Any]) -> list[StandaloneOpCase]:
     cases: list[StandaloneOpCase] = []
-    configs = [
-        ((128, 32), (128, 32), 1),
-        ((256, 64), (256, 128), 1),
-        ((64, 16, 32), (64, 16, 64), 2),
-        ((32, 8, 16, 4), (32, 8, 16, 8), 3),
-    ]
-    input_counts = [2, 3]
-    for (left_shape, right_shape, axis), input_count, threads in product(configs, input_counts, thread_values):
+    configs = _list_of_dicts(op_config, "configs", op_type="Concat")
+    input_counts = _int_values(op_config, "input_counts", op_type="Concat")
+    for config, input_count, threads in product(configs, input_counts, thread_values):
+        left_shape = _shape_tuple(config.get("left_shape"), field_name="Concat.configs[].left_shape")
+        right_shape = _shape_tuple(config.get("right_shape"), field_name="Concat.configs[].right_shape")
+        axis = int(config.get("axis"))
         input_shapes = [left_shape, right_shape]
         if input_count == 3:
             input_shapes.append(right_shape)
@@ -413,15 +486,12 @@ def generate_concat_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
     return cases
 
 
-def generate_transpose_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+def generate_transpose_cases(thread_values: list[int], op_config: dict[str, Any]) -> list[StandaloneOpCase]:
     cases: list[StandaloneOpCase] = []
-    configs = [
-        ((128, 64), (1, 0)),
-        ((64, 32, 16), (1, 0, 2)),
-        ((32, 8, 16, 4), (0, 2, 3, 1)),
-        ((16, 8, 4, 2), (3, 2, 1, 0)),
-    ]
-    for (shape, perm), threads in product(configs, thread_values):
+    configs = _list_of_dicts(op_config, "configs", op_type="Transpose")
+    for config, threads in product(configs, thread_values):
+        shape = _shape_tuple(config.get("shape"), field_name="Transpose.configs[].shape")
+        perm = tuple(_int_list(config.get("perm"), field_name="Transpose.configs[].perm"))
         output_shape = tuple(shape[index] for index in perm)
         params = {"b": shape[0], "i": shape[-1], "p": "".join(str(x) for x in perm), "t": threads}
         combo = combo_name("Transpose", params)
@@ -447,10 +517,12 @@ def generate_transpose_cases(thread_values: list[int]) -> list[StandaloneOpCase]
     return cases
 
 
-def generate_flatten_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+def generate_flatten_cases(thread_values: list[int], op_config: dict[str, Any]) -> list[StandaloneOpCase]:
     cases: list[StandaloneOpCase] = []
-    configs = [((64, 32, 16), 1), ((32, 8, 16, 4), 2), ((16, 4, 8, 8), 3)]
-    for (shape, axis), threads in product(configs, thread_values):
+    configs = _list_of_dicts(op_config, "configs", op_type="Flatten")
+    for config, threads in product(configs, thread_values):
+        shape = _shape_tuple(config.get("shape"), field_name="Flatten.configs[].shape")
+        axis = int(config.get("axis"))
         left = element_count(shape[:axis])
         right = element_count(shape[axis:])
         params = {"b": shape[0], "i": shape[-1], "a": axis, "t": threads}
@@ -477,15 +549,12 @@ def generate_flatten_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
     return cases
 
 
-def generate_reshape_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+def generate_reshape_cases(thread_values: list[int], op_config: dict[str, Any]) -> list[StandaloneOpCase]:
     cases: list[StandaloneOpCase] = []
-    configs = [
-        ((64, 32, 16), (64, 512)),
-        ((32, 8, 16, 4), (32, 128, 16)),
-        ((16, 4, 8, 8), (16, 4, 64)),
-        ((128, 64), (128, 8, 8)),
-    ]
-    for (input_shape, target_shape), threads in product(configs, thread_values):
+    configs = _list_of_dicts(op_config, "configs", op_type="Reshape")
+    for config, threads in product(configs, thread_values):
+        input_shape = _shape_tuple(config.get("input_shape"), field_name="Reshape.configs[].input_shape")
+        target_shape = _shape_tuple(config.get("target_shape"), field_name="Reshape.configs[].target_shape")
         shape_init = np.asarray(target_shape, dtype=np.int64)
         params = {"b": input_shape[0], "i": input_shape[-1], "r": len(target_shape), "t": threads}
         combo = combo_name("Reshape", params)
@@ -511,10 +580,12 @@ def generate_reshape_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
     return cases
 
 
-def generate_unsqueeze_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+def generate_unsqueeze_cases(thread_values: list[int], op_config: dict[str, Any]) -> list[StandaloneOpCase]:
     cases: list[StandaloneOpCase] = []
-    configs = [((128, 64), (0,)), ((64, 32, 16), (1, 3)), ((32, 16), (2,))]
-    for (input_shape, axes), threads in product(configs, thread_values):
+    configs = _list_of_dicts(op_config, "configs", op_type="Unsqueeze")
+    for config, threads in product(configs, thread_values):
+        input_shape = _shape_tuple(config.get("input_shape"), field_name="Unsqueeze.configs[].input_shape")
+        axes = tuple(_int_list(config.get("axes"), field_name="Unsqueeze.configs[].axes"))
         output_shape = list(input_shape)
         for axis in sorted(axes):
             output_shape.insert(axis, 1)
@@ -543,9 +614,9 @@ def generate_unsqueeze_cases(thread_values: list[int]) -> list[StandaloneOpCase]
     return cases
 
 
-def generate_shape_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+def generate_shape_cases(thread_values: list[int], op_config: dict[str, Any]) -> list[StandaloneOpCase]:
     cases: list[StandaloneOpCase] = []
-    shapes = [(128, 64), (64, 32, 16), (32, 16, 8, 4)]
+    shapes = _shape_values(op_config, "shapes", op_type="Shape")
     for shape, threads in product(shapes, thread_values):
         params = {"b": shape[0], "i": shape[-1], "r": len(shape), "t": threads}
         combo = combo_name("Shape", params)
@@ -571,15 +642,13 @@ def generate_shape_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
     return cases
 
 
-def generate_reducesum_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+def generate_reducesum_cases(thread_values: list[int], op_config: dict[str, Any]) -> list[StandaloneOpCase]:
     cases: list[StandaloneOpCase] = []
-    configs = [
-        ((128, 64), (1,), 1),
-        ((64, 32, 16), (1,), 0),
-        ((32, 8, 16, 4), (2, 3), 1),
-        ((16, 4, 8, 8), (1, 2), 0),
-    ]
-    for (input_shape, axes, keepdims), threads in product(configs, thread_values):
+    configs = _list_of_dicts(op_config, "configs", op_type="ReduceSum")
+    for config, threads in product(configs, thread_values):
+        input_shape = _shape_tuple(config.get("input_shape"), field_name="ReduceSum.configs[].input_shape")
+        axes = tuple(_int_list(config.get("axes"), field_name="ReduceSum.configs[].axes"))
+        keepdims = int(config.get("keepdims"))
         axes_set = set(axes)
         output_shape = []
         for index, dim in enumerate(input_shape):
@@ -615,15 +684,14 @@ def generate_reducesum_cases(thread_values: list[int]) -> list[StandaloneOpCase]
     return cases
 
 
-def generate_gather_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+def generate_gather_cases(thread_values: list[int], op_config: dict[str, Any]) -> list[StandaloneOpCase]:
     cases: list[StandaloneOpCase] = []
-    configs = [
-        (4096, 64, 128, 16),
-        (8192, 128, 256, 32),
-        (16384, 256, 512, 64),
-        (32768, 64, 1024, 32),
-    ]
-    for (table_size, dim, batch_size, lookup_count), threads in product(configs, thread_values):
+    configs = _list_of_dicts(op_config, "configs", op_type="Gather")
+    for config, threads in product(configs, thread_values):
+        table_size = int(config.get("table_size"))
+        dim = int(config.get("dim"))
+        batch_size = int(config.get("batch_size"))
+        lookup_count = int(config.get("lookup_count"))
         data_shape = (table_size, dim)
         index_shape = (batch_size, lookup_count)
         indices = np.arange(batch_size * lookup_count, dtype=np.int64).reshape(index_shape) % table_size
@@ -660,8 +728,8 @@ def generate_gather_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
 CASE_GENERATORS = {
     "Add": generate_add_cases,
     "Mul": generate_mul_cases,
-    "Relu": lambda thread_values: generate_unary_cases("Relu", thread_values),
-    "Sigmoid": lambda thread_values: generate_unary_cases("Sigmoid", thread_values),
+    "Relu": lambda thread_values, op_config: generate_unary_cases("Relu", thread_values, op_config),
+    "Sigmoid": lambda thread_values, op_config: generate_unary_cases("Sigmoid", thread_values, op_config),
     "MatMul": generate_matmul_cases,
     "Gemm": generate_gemm_cases,
     "Concat": generate_concat_cases,
@@ -675,12 +743,21 @@ CASE_GENERATORS = {
 }
 
 
-def build_cases(op_types: list[str], thread_values: list[int], max_combos_per_op: int) -> dict[str, list[StandaloneOpCase]]:
+def build_cases(
+    op_types: list[str],
+    thread_values: list[int],
+    max_combos_per_op: int,
+    sweep_config: dict[str, Any],
+) -> dict[str, list[StandaloneOpCase]]:
     cases_by_source: dict[str, list[StandaloneOpCase]] = {}
+    op_configs = sweep_config.get("ops", {})
     for op_type in op_types:
         if op_type not in CASE_GENERATORS:
             raise ValueError(f"Unsupported standalone op type: {op_type}")
-        op_cases = CASE_GENERATORS[op_type](thread_values)
+        op_config = op_configs.get(op_type)
+        if not isinstance(op_config, dict):
+            raise ValueError(f"Standalone sweep config is missing an 'ops.{op_type}' mapping")
+        op_cases = CASE_GENERATORS[op_type](thread_values, op_config)
         if max_combos_per_op > 0:
             op_cases = op_cases[:max_combos_per_op]
         cases_by_source[_base_source_name(op_type)] = op_cases
@@ -993,6 +1070,7 @@ def run_standalone_sweep(
     output_root: Path,
     requested_ops: list[str],
     thread_values: list[int],
+    sweep_config_path: Path | None,
     max_combos_per_op: int,
     warmup_runs: int,
     num_batches: int,
@@ -1005,8 +1083,19 @@ def run_standalone_sweep(
     disable_profile_stability_filter: bool,
 ) -> dict[str, Any]:
     ops = resolve_ops(requested_ops)
-    cases_by_source = build_cases(ops, thread_values, max_combos_per_op=max_combos_per_op)
+    resolved_sweep_config_path, sweep_config = load_standalone_sweep_config(sweep_config_path)
+    cases_by_source = build_cases(
+        ops,
+        thread_values,
+        max_combos_per_op=max_combos_per_op,
+        sweep_config=sweep_config,
+    )
     ensure_dir(output_root)
+    resolved_config_snapshot_path = output_root / "standalone_sweep_config_resolved.json"
+    resolved_config_snapshot_path.write_text(
+        json.dumps(sweep_config, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
 
     source_roots: dict[str, Path] = {}
     materialized: dict[str, list[dict[str, Any]]] = {}
@@ -1024,6 +1113,8 @@ def run_standalone_sweep(
         "output_root": str(output_root),
         "ops": ops,
         "thread_values": list(thread_values),
+        "sweep_config_path": str(resolved_sweep_config_path),
+        "resolved_sweep_config_snapshot": str(resolved_config_snapshot_path),
         "max_combos_per_op": int(max_combos_per_op),
         "warmup_runs": int(warmup_runs),
         "num_batches": int(num_batches),

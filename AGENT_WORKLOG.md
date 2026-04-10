@@ -356,3 +356,36 @@ Validation run:
 Open risks:
 - The standalone generator currently prioritizes broad operator and shape/parameter coverage over precise workload realism; it is suitable for expanding support coverage, but some ops will still benefit from future distribution tuning once real transfer gaps are measured.
 - The generated combo grids are intentionally capped by `--max-combos-per-op`; a large production sweep should increase that cap and likely vary `--thread-values` beyond the smoke-test default to improve concurrency-related generalization.
+
+### 2026-04-10 - Externalize standalone op sweep ranges into configurable JSON/YAML
+
+Request summary:
+- Move the per-operator standalone sweep grids out of Python code and into editable config files.
+- Keep the existing standalone runner behavior intact by shipping a repository default config, while allowing user overrides without code changes.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cli.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/standalone_sweep.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/configs/standalone_op_sweep.default.json`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/STANDALONE_OP_DATASET_CONTRACT.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+
+Behavior changes:
+- Added a repository-owned default standalone sweep config at `configs/standalone_op_sweep.default.json`; the previous hard-coded per-op ranges now live in that file instead of inside the generators.
+- Added `--sweep-config` to `cli.py standalone`, allowing callers to pass a JSON or YAML override file for per-op range control.
+- Implemented recursive config merging in `cpu_perf_model.standalone_sweep`, so an override file can replace only selected operator sections while inheriting the rest from the default config.
+- Updated all standalone case generators (`Add` through `Gather`) to consume op-specific grids from the loaded config rather than fixed in-code tables.
+- Added a resolved config snapshot output (`standalone_sweep_config_resolved.json`) under each standalone sweep output root for reproducibility.
+- Updated the standalone contract doc with the new config-file workflow and an example YAML override.
+
+Validation run:
+- `python3 -m py_compile /data/qc/dlrm/ORT/CPU_Perf_Model/cli.py /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/standalone_sweep.py /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/dataset_builder.py`
+- `git -C /data/qc/dlrm/ORT/CPU_Perf_Model diff --check`
+- Default-config smoke test:
+  - `conda run -n ort python /data/qc/dlrm/ORT/CPU_Perf_Model/cli.py standalone --output-root /tmp/cpu_perf_model_cfg_smoke --ops Add Gather --thread-values 1 --max-combos-per-op 1 --warmup-runs 1 --num-batches 3 --dataset-output-dir /tmp/cpu_perf_model_cfg_dataset`
+- YAML-override smoke test:
+  - `conda run -n ort python /data/qc/dlrm/ORT/CPU_Perf_Model/cli.py standalone --output-root /tmp/cpu_perf_model_cfg_yaml --ops Add --sweep-config /tmp/standalone_override.yaml --thread-values 1 --max-combos-per-op 1 --warmup-runs 1 --num-batches 3`
+
+Open risks:
+- The current merge policy replaces whole lists rather than appending to them; this keeps overrides predictable, but large incremental extensions still require restating the full list for the field being replaced.
+- JSON is dependency-free and now the default format; YAML overrides depend on `PyYAML` being available in the runtime environment.

@@ -20,6 +20,7 @@ manifest 模式下，builder 不再要求数据必须位于 `features_extensible
 python ORT/CPU_Perf_Model/cli.py standalone \
   --output-root ORT/CPU_Perf_Model/artifacts/latest/standalone_sources \
   --ops all \
+  --sweep-config ORT/CPU_Perf_Model/configs/standalone_op_sweep.default.json \
   --thread-values 1,2,4,8 \
   --max-combos-per-op 32 \
   --num-batches 5 \
@@ -32,7 +33,66 @@ python ORT/CPU_Perf_Model/cli.py standalone \
 2. 运行 ORT CPU profiling
 3. 导出 `features/`、`op_shapes/`、`onnx_profiles/`、`logs/`
 4. 自动写出 `standalone_source_manifest.json`
-5. 可选继续构建最终 `dataset_full.csv`
+5. 将实际使用的 sweep 配置快照落盘为 `standalone_sweep_config_resolved.json`
+6. 可选继续构建最终 `dataset_full.csv`
+
+## Sweep Config
+
+standalone 参数范围不再写死在 Python 中，默认配置放在：
+
+- `ORT/CPU_Perf_Model/configs/standalone_op_sweep.default.json`
+
+`cli.py standalone` 支持：
+
+- `--sweep-config <path>`
+
+配置文件支持：
+
+- `.json`
+- `.yaml`
+- `.yml`
+
+推荐做法是：
+
+1. 保留仓库里的默认 JSON 作为基线。
+2. 按实验需要写一个只覆盖部分算子的 override YAML/JSON。
+3. 运行时通过 `--sweep-config` 传入，runner 会先加载默认配置，再做递归覆盖。
+
+例如，只想扩 `Gather` 和 `MatMul` 的范围，可以写：
+
+```yaml
+ops:
+  Gather:
+    configs:
+      - table_size: 4096
+        dim: 64
+        batch_size: 128
+        lookup_count: 16
+      - table_size: 65536
+        dim: 256
+        batch_size: 2048
+        lookup_count: 128
+  MatMul:
+    dims:
+      - m: 128
+        k: 64
+        n: 32
+      - m: 2048
+        k: 512
+        n: 128
+```
+
+然后执行：
+
+```bash
+python ORT/CPU_Perf_Model/cli.py standalone \
+  --output-root ORT/CPU_Perf_Model/artifacts/latest/standalone_sources_custom \
+  --ops Gather MatMul \
+  --sweep-config /path/to/standalone_override.yaml \
+  --thread-values 1,2,4,8 \
+  --max-combos-per-op 64 \
+  --dataset-output-dir ORT/CPU_Perf_Model/artifacts/latest/standalone_dataset_custom
+```
 
 ## Manifest Schema
 
