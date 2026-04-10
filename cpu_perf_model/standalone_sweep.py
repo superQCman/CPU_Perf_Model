@@ -248,6 +248,23 @@ def _shape_values(config: dict[str, Any], key: str, *, op_type: str) -> list[tup
     return [_shape_tuple(item, field_name=f"{op_type}.{key}") for item in values]
 
 
+def _ensure_same_element_count(
+    input_shape: tuple[int, ...],
+    target_shape: tuple[int, ...],
+    *,
+    op_type: str,
+    field_name: str,
+) -> None:
+    input_elems = element_count(input_shape)
+    target_elems = element_count(target_shape)
+    if input_elems != target_elems:
+        raise ValueError(
+            f"{op_type} config {field_name} has mismatched element counts: "
+            f"input_shape={list(input_shape)} ({input_elems}) vs "
+            f"target_shape={list(target_shape)} ({target_elems})"
+        )
+
+
 def load_standalone_sweep_config(config_path: Path | None) -> tuple[Path, dict[str, Any]]:
     default_path = DEFAULT_STANDALONE_SWEEP_CONFIG_PATH.resolve()
     config = _load_structured_config(default_path)
@@ -552,9 +569,15 @@ def generate_flatten_cases(thread_values: list[int], op_config: dict[str, Any]) 
 def generate_reshape_cases(thread_values: list[int], op_config: dict[str, Any]) -> list[StandaloneOpCase]:
     cases: list[StandaloneOpCase] = []
     configs = _list_of_dicts(op_config, "configs", op_type="Reshape")
-    for config, threads in product(configs, thread_values):
+    for config_index, (config, threads) in enumerate(product(configs, thread_values)):
         input_shape = _shape_tuple(config.get("input_shape"), field_name="Reshape.configs[].input_shape")
         target_shape = _shape_tuple(config.get("target_shape"), field_name="Reshape.configs[].target_shape")
+        _ensure_same_element_count(
+            input_shape,
+            target_shape,
+            op_type="Reshape",
+            field_name=f"configs[{config_index % len(configs)}]",
+        )
         shape_init = np.asarray(target_shape, dtype=np.int64)
         params = {"b": input_shape[0], "i": input_shape[-1], "r": len(target_shape), "t": threads}
         combo = combo_name("Reshape", params)

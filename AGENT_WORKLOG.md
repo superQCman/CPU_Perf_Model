@@ -432,3 +432,32 @@ Validation run:
 Open risks:
 - This preset meaningfully widens the support domain, but it still cannot guarantee freedom from criticism if future reviewers expect feature dimensions that are not currently represented in the model contract, such as explicit index-locality features for `Gather`.
 - The stronger preset is intentionally more expensive; the default script settings are appropriate for a serious data build, not for quick smoke testing.
+
+### 2026-04-10 - Fix invalid Reshape preset and add upfront shape-cardinality validation
+
+Request summary:
+- Repair the standalone generalization preset after a runtime failure on an invalid `Reshape` target shape.
+- Add an earlier validation check so malformed reshape configs fail fast with a configuration error instead of surfacing later from ONNX Runtime.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/configs/standalone_op_sweep.default.json`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/configs/standalone_op_sweep.generalization_strong.yaml`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/standalone_sweep.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+
+Behavior changes:
+- Corrected the invalid reshape target from `[32, 128, 16]` to `[32, 128, 4]` in both the default and strong standalone sweep presets so the input and target shapes now preserve element count.
+- Added `_ensure_same_element_count(...)` in `cpu_perf_model.standalone_sweep` and wired it into `generate_reshape_cases(...)`.
+- Standalone sweep generation now raises a direct configuration `ValueError` for malformed reshape entries before model execution starts.
+
+Validation run:
+- Verified reshape element-count parity for all entries in:
+  - `configs/standalone_op_sweep.default.json`
+  - `configs/standalone_op_sweep.generalization_strong.yaml`
+- `python3 -m py_compile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/standalone_sweep.py /data/qc/dlrm/ORT/CPU_Perf_Model/cli.py`
+- `git -C /data/qc/dlrm/ORT/CPU_Perf_Model diff --check`
+- Strong-preset script smoke test after the fix:
+  - `bash /data/qc/dlrm/ORT/CPU_Perf_Model/examples/run_standalone_generalization_strong.sh /tmp/cpu_perf_model_strong_fix_out /tmp/cpu_perf_model_strong_fix_dataset --ops Reshape Add Gather --thread-values 1 --max-combos-per-op 2 --warmup-runs 1 --num-batches 3`
+
+Open risks:
+- This patch closes the immediate `Reshape` failure path, but it does not yet add the same kind of explicit structural validation for every other op family; future preset expansions should still be checked carefully when introducing new axes, permutation, or concat-shape combinations.

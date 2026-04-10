@@ -175,7 +175,7 @@
         },
         {
           "input_shape": [32, 8, 16, 4],
-          "target_shape": [32, 128, 16]
+          "target_shape": [32, 128, 4]
         },
         {
           "input_shape": [16, 4, 8, 8],
