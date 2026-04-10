@@ -929,3 +929,44 @@ Outcome:
 Residual risks:
 - This round closes the requested zero-shot threshold on the current Kunpeng-920-backed real dataset, but it still relies on family-level priors that were sharpened using this workload family; broader cross-hardware validation still needs LOHO-style multi-hardware data before claiming the same accuracy generally.
 - The remaining high-error families are still `Relu`, `Concat`, and `Transpose`; they are now below the requested ceiling, but they remain the first places to revisit if the workload mix changes.
+
+## 2026-04-10 - Document and tighten the zero-shot contract for analytical v2
+
+Request summary:
+- Write a standalone document under `cross_hw_v2/` that explains analytical v2 implementation flow and zero-shot logic.
+- Rigorously validate that the zero-shot path does not perform further fitting on the target machine.
+- Re-check likely review objections and fix any logic holes immediately if found.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_zero_shot_eval.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/validate_zero_shot_contract.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/ANALYTICAL_V2_IMPLEMENTATION_AND_ZERO_SHOT_VALIDATION.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/README.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+
+Behavior changes:
+- Tightened `run_zero_shot_eval.py` so it now enforces a strict zero-shot contract:
+  - removed `spec_plus_measurement` from the zero-shot entrypoint
+  - removed measured-override input from the zero-shot entrypoint
+  - fixed emitted metadata so zero-shot runs are always labeled `signature_source=spec_only`
+- Added `validate_zero_shot_contract.py` to make the zero-shot claim executable instead of rhetorical:
+  - checks that the built signature uses `source_mode=spec_only`
+  - checks that `measured_override` is empty
+  - checks that all `beta_*` remain exactly `1.0`
+  - checks prediction invariance after zeroing the label columns, proving that inference does not read target-machine labels
+- Added a standalone design note:
+  - `ANALYTICAL_V2_IMPLEMENTATION_AND_ZERO_SHOT_VALIDATION.md`
+  - documents implementation flow, exact zero-shot meaning, what is and is not claimed, likely review objections, and the current validation boundary
+- Updated `cross_hw_v2/README.md` to point to the new design note and to clarify that `run_zero_shot_eval.py` is now strictly `spec_only`.
+
+Validation run:
+- `python -m py_compile /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_zero_shot_eval.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/validate_zero_shot_contract.py`
+- `python /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/validate_zero_shot_contract.py --dataset-csv /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/cross_hw_v2_backfill/dataset_all_78910_nodrop_expected.csv --hardware-profile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/hardware_profile/kunpeng920_single_numa.yaml --split test --output-json /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/cross_hw_v2_zero_shot_contract_validation/validation.json`
+- `python /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_zero_shot_eval.py --dataset-csv /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/cross_hw_v2_backfill/dataset_all_78910_nodrop_expected.csv --hardware-profile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/hardware_profile/kunpeng920_single_numa.yaml --split test --output-dir /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/cross_hw_v2_backfill_eval_tuned6/zero_shot_test`
+- `git -C /data/qc/dlrm/ORT/CPU_Perf_Model diff --check`
+
+Open risks:
+- The zero-shot contract is now strict and executable, but the broader scientific claim still has a hard evidence boundary:
+  - current proof is that deployment-time zero-shot on the covered family does not require target-machine fitting
+  - current proof is not that every future hardware family will reach the same accuracy without additional family-prior work
+- The current documentation is intentionally explicit that offline family-prior construction and deployment-time target-machine fitting are different concepts; future writeups must preserve that distinction or they will overclaim.

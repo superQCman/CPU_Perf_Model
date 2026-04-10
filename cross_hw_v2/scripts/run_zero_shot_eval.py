@@ -23,8 +23,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--hardware-profile", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--split", default="all")
-    parser.add_argument("--signature-source", choices=["spec_only", "spec_plus_measurement"], default="spec_only")
-    parser.add_argument("--measured-override", default="")
     parser.add_argument("--reduce-tree-factor", type=float, default=1.0)
     parser.add_argument("--meta-mode", choices=["runtime_only", "zero"], default="runtime_only")
     return parser.parse_args()
@@ -37,10 +35,9 @@ def main() -> None:
     frame = pd.read_csv(args.dataset_csv, low_memory=False)
     if args.split != "all" and "split" in frame.columns:
         frame = frame[frame["split"].astype(str) == args.split].copy()
-    measured_override = args.measured_override if args.signature_source == "spec_plus_measurement" else None
     signature = build_signature_from_paths(
         hardware_profile_path=args.hardware_profile,
-        measured_override_path=measured_override,
+        measured_override_path=None,
     )
     write_signature(signature, output_dir / "hardware_signature.json")
     prediction_df = predict_frame(
@@ -54,7 +51,7 @@ def main() -> None:
     family_metrics.to_csv(output_dir / "family_metrics.csv", index=False)
     metrics = {
         "protocol": "zero_shot",
-        "signature_source": args.signature_source,
+        "signature_source": "spec_only",
         "split": args.split,
         "overall": metric_summary(prediction_df),
         "by_family": family_metrics.to_dict(orient="records"),
@@ -66,4 +63,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

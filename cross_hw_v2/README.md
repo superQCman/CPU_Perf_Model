@@ -14,6 +14,11 @@
 - `scripts/run_uncertainty_eval.py`
 - `scripts/run_leave_one_hardware_out.py`
 - `scripts/run_graph_eval.py`
+- `scripts/validate_zero_shot_contract.py`
+
+补充文档：
+
+- `ANALYTICAL_V2_IMPLEMENTATION_AND_ZERO_SHOT_VALIDATION.md`
 
 最小 zero-shot 示例：
 
@@ -34,4 +39,7 @@ python ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_few_shot_eval.py \
   --k 16
 ```
 
-如果提供真机微基准汇总结果，可以通过 `--measured-override` 进入 `spec_plus_measurement` 模式；不提供时默认走 `spec_only`。
+注意：
+
+- `run_zero_shot_eval.py` 现在是严格 `spec_only` 路线，不接受 measured override。
+- 如果提供真机微基准汇总结果，只能走非 zero-shot 路线，例如 `build_hw_signature.py --measured-override ...` 或 few-shot / uncertainty 分析路径。
