@@ -24,6 +24,7 @@ from .service_curves import (
     latency_us_for_working_set,
     p_add,
     p_exp,
+    p_fma,
     p_gemm_sust,
     p_mul,
     platform_line_size,
@@ -36,6 +37,12 @@ from .service_curves import (
 COPY_FAMILY = "copy_like"
 COMPUTE_FAMILY = "compute_like"
 META_FAMILY = "meta"
+
+
+def _legacy(signature: dict[str, Any]) -> dict[str, float]:
+    prior = signature.get("family_prior", {}) or {}
+    legacy = prior.get("legacy_proxy", {}) or {}
+    return {str(key): float(value) for key, value in legacy.items() if isinstance(value, (int, float))}
 
 
 @dataclass(frozen=True)
@@ -70,8 +77,14 @@ def _fma_time(flops: float, rate_per_s: float) -> float:
 
 def predict_gather(row: pd.Series, signature: dict[str, Any]) -> PredictionBreakdown:
     sample = gather_sample(row)
+    legacy = _legacy(signature)
     line_size = platform_line_size(signature)
-    unique_lines = sample["n_unique_idx"] * math.ceil(sample["row_bytes"] / max(line_size, 1))
+    request_rows = max(sample["n_req"], 1.0)
+    unique_rows = max(sample["n_unique_idx"], 1.0)
+    reuse_ratio = max(request_rows / unique_rows, 1.0)
+    reuse_exp = min(max(legacy.get("gather_reuse_penalty_exp", 0.33), 0.0), 1.0)
+    effective_rows = unique_rows * math.pow(reuse_ratio, reuse_exp)
+    unique_lines = effective_rows * math.ceil(sample["row_bytes"] / max(line_size, 1))
     rand_bytes = unique_lines * line_size
     t_rand = _safe_div_time(rand_bytes, bw_rand_line(signature, int(max(sample["working_set_eff"], 1.0)), int(sample["threads"])))
     write_bytes = sample["out_bytes"] + sample["idx_bytes"]
@@ -120,6 +133,7 @@ def predict_transpose(row: pd.Series, signature: dict[str, Any]) -> PredictionBr
 
 def predict_concat(row: pd.Series, signature: dict[str, Any]) -> PredictionBreakdown:
     sample = concat_sample(row)
+    legacy = _legacy(signature)
     threads = int(sample["threads"])
     copy_us = 0.0
     fe_us = 0.0
@@ -128,32 +142,56 @@ def predict_concat(row: pd.Series, signature: dict[str, Any]) -> PredictionBreak
         copy_us += _safe_div_time(segment, bw_copy(signature, int(max(segment, 1.0)), threads))
         fe_us += _safe_div_time(segment, issue_bw)
     mem_us = max(copy_us, fe_us)
-    ctrl_us = t_runtime(signature, COPY_FAMILY, threads)
+    ctrl_us = max(
+        t_runtime(signature, COPY_FAMILY, threads),
+        float(sample.get("input_count", 1.0)) * max(legacy.get("tau_dispatch", 0.0), 0.0),
+    )
     return PredictionBreakdown(ctrl_us + mem_us, mem_us, 0.0, ctrl_us, 0.0, "Concat", "segment_sum")
 
 
 def predict_gemm(row: pd.Series, signature: dict[str, Any]) -> PredictionBreakdown:
     sample = gemm_sample(row)
+    legacy = _legacy(signature)
     threads = int(sample["threads"])
-    tile = tile_guess(signature)
-    calib = signature.get("calibration", {}) or {}
-    beta_tile = float(calib.get("beta_tile", 1.0))
-    rho_tile = 4.0 * max(beta_tile, 1e-6)
-    phi_m = min(1.0, sample["m"] / max(rho_tile * tile["m_r"], 1e-9))
-    phi_n = min(1.0, sample["n"] / max(rho_tile * tile["n_r"], 1e-9))
-    phi_k = min(1.0, sample["k"] / max(rho_tile * tile["k_c"], 1e-9))
     flops = 2.0 * sample["batch_count"] * sample["m"] * sample["n"] * sample["k"]
-    comp_rate = p_gemm_sust(signature, threads) * max(phi_m * phi_n * phi_k, 1e-9)
+    rho_eff = (
+        max(legacy.get("rho_fma_inf", 0.55), 1e-6)
+        * sample["m"] / max(sample["m"] + max(legacy.get("M50", 128.0), 0.0), 1e-9)
+        * sample["n"] / max(sample["n"] + max(legacy.get("N50", 16.0), 0.0), 1e-9)
+        * sample["k"] / max(sample["k"] + max(legacy.get("K50", 32.0), 0.0), 1e-9)
+    )
+    comp_rate = p_fma(signature, int(max(sample["io_bytes"], 1.0)), threads) * max(rho_eff, 1e-9)
     t_comp = _fma_time(flops, comp_rate)
     t_mem = _safe_div_time(sample["io_bytes"], bw_stream_rw(signature, int(max(sample["io_bytes"], 1.0)), threads))
     ctrl_us = t_runtime(signature, COMPUTE_FAMILY, threads)
     dominant = max(t_mem, t_comp)
-    return PredictionBreakdown(ctrl_us + dominant, t_mem, t_comp, ctrl_us, 0.0, str(sample["op_type"]), "tile_normalized")
+    return PredictionBreakdown(ctrl_us + dominant, t_mem, t_comp, ctrl_us, 0.0, str(sample["op_type"]), "legacy_gemm_proxy")
+
+
+def predict_matmul(row: pd.Series, signature: dict[str, Any]) -> PredictionBreakdown:
+    sample = gemm_sample(row)
+    legacy = _legacy(signature)
+    threads = int(sample["threads"])
+    flops = 2.0 * sample["batch_count"] * sample["m"] * sample["n"] * sample["k"]
+    occ_ref = max(legacy.get("occ_ref", 16.0), 1e-6)
+    rho_eff = (
+        max(legacy.get("rho_tiny_inf", 0.24), 1e-6)
+        * min(sample["m"] / occ_ref, 1.0)
+        * min(sample["n"] / occ_ref, 1.0)
+        * sample["k"] / max(sample["k"] + max(legacy.get("K50_tiny", 0.0), 0.0), 1e-9)
+    )
+    comp_rate = p_fma(signature, int(max(sample["io_bytes"], 1.0)), threads) * max(rho_eff, 1e-9)
+    t_comp = _fma_time(flops, comp_rate)
+    t_launch = math.ceil(sample["batch_count"] / max(float(threads), 1.0)) * max(legacy.get("tau_micro", 0.0), 0.0)
+    ctrl_us = t_runtime(signature, COMPUTE_FAMILY, threads)
+    total = ctrl_us + t_comp + t_launch
+    return PredictionBreakdown(total, 0.0, t_comp, ctrl_us + t_launch, 0.0, "MatMul", "legacy_tiny_matmul")
 
 
 def predict_elementwise(row: pd.Series, signature: dict[str, Any]) -> PredictionBreakdown:
     op_type = str(row.get("op_type", "")).strip()
     sample = elementwise_sample(row)
+    legacy = _legacy(signature)
     threads = int(sample["threads"])
     bytes_total = sample["bytes_in_total"] + sample["bytes_out"]
     t_mem = _safe_div_time(bytes_total, bw_stream_rw(signature, int(max(bytes_total, 1.0)), threads))
@@ -163,8 +201,14 @@ def predict_elementwise(row: pd.Series, signature: dict[str, Any]) -> Prediction
         t_comp = _safe_div_time(sample["n_elem"], p_mul(signature, int(max(bytes_total, 1.0)), threads))
     else:
         t_comp = _safe_div_time(sample["n_elem"], p_exp(signature, int(max(bytes_total, 1.0)), threads))
+    floor_us = {
+        "Add": max(legacy.get("tau_add", 8.0), 0.0),
+        "Mul": max(legacy.get("tau_mul", 12.0), 0.0),
+        "Sigmoid": max(legacy.get("tau_sigmoid", 8.0), 0.0),
+        "Relu": max(legacy.get("tau_relu_start", 0.0), 0.0),
+    }.get(op_type, 0.0)
     ctrl_us = t_runtime(signature, COPY_FAMILY, threads)
-    dominant = max(t_mem, t_comp)
+    dominant = max(t_mem, t_comp, floor_us)
     return PredictionBreakdown(ctrl_us + dominant, t_mem, t_comp, ctrl_us, 0.0, op_type, "stream_plus_vector")
 
 
@@ -172,8 +216,16 @@ def predict_meta(row: pd.Series, signature: dict[str, Any], mode: str = "runtime
     sample = meta_sample(row)
     if mode == "zero":
         return PredictionBreakdown(0.0, 0.0, 0.0, 0.0, 0.0, "Meta", "zero")
-    ctrl_us = t_runtime(signature, META_FAMILY, int(sample["threads"]))
-    return PredictionBreakdown(ctrl_us, 0.0, 0.0, ctrl_us, 0.0, "Meta", "runtime_only")
+    legacy = _legacy(signature)
+    op_type = str(row.get("op_type", "")).strip()
+    base_lookup = {
+        "Shape": legacy.get("meta_shape_us", 15.0),
+        "Reshape": legacy.get("meta_reshape_us", 18.0),
+        "Unsqueeze": legacy.get("meta_unsqueeze_us", 8.0),
+        "Flatten": legacy.get("meta_flatten_us", 8.0),
+    }
+    ctrl_us = max(t_runtime(signature, META_FAMILY, int(sample["threads"])), base_lookup.get(op_type, legacy.get("meta_shape_us", 15.0)))
+    return PredictionBreakdown(ctrl_us, 0.0, 0.0, ctrl_us, 0.0, "Meta", "meta_floor")
 
 
 def predict_row(row: pd.Series, signature: dict[str, Any], *, reduce_tree_factor: float = 1.0, meta_mode: str = "runtime_only") -> PredictionBreakdown:
@@ -186,8 +238,10 @@ def predict_row(row: pd.Series, signature: dict[str, Any], *, reduce_tree_factor
         return predict_transpose(row, signature)
     if family == "Concat":
         return predict_concat(row, signature)
-    if family in {"Gemm", "MatMul"}:
+    if family == "Gemm":
         return predict_gemm(row, signature)
+    if family == "MatMul":
+        return predict_matmul(row, signature)
     if family in {"Add", "Mul", "Relu", "Sigmoid"}:
         return predict_elementwise(row, signature)
     return predict_meta(row, signature, mode=meta_mode)

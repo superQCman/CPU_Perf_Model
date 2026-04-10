@@ -246,6 +246,7 @@ def concat_sample(row: pd.Series) -> dict[str, Any]:
         segments.extend([segment_size] * max(prefix, 1))
     return {
         "segments": segments,
+        "input_count": float(len(inputs)),
         "threads": max(_safe_float(row.get("num_threads"), 1.0), 1.0),
     }
 

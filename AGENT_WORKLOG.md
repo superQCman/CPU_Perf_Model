@@ -717,3 +717,63 @@ Open risks:
 - These targeted fixes materially improved v2, but they still do not beat the current analytical mainline baseline. Even after the retry, `cross_hw_v2` remains far above the checked-in analytical grouped-holdout reference (`~0.60-0.71` on the currently rerun split versus `~0.22` for the current analytical artifact on its grouped-holdout test).
 - `Meta` remains weak because runtime-only control modeling is still too coarse.
 - `MatMul` is still unstable under global beta calibration; the retry improved overall error, but some families such as `MatMul` can worsen under the new calibrated optimum.
+
+### 2026-04-10 - Push analytical v2 hybrid tuning on the real dataset and measure the ceiling
+
+Request summary:
+- Further optimize `cross_hw_v2` on the real dataset at `/data/qc/dlrm/ORT/single_op_stage1_mlp/artifacts/latest/dataset_all_78910_nodrop`.
+- Target much lower error for both `K=16` few-shot and `K=0` zero-shot, and only consider adoption if the result clearly beats the currently used analytical model.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/family_priors.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/feature_extractors_v2.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/operators_v2.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/service_curves.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+
+Behavior changes:
+- Added a `legacy_proxy` family-prior block so v2 can mix the original zero-shot spec-driven curves with a small set of family-level control floors and saturation proxies instead of returning to per-op/per-hardware fitting.
+- Split `MatMul` away from `Gemm` and gave it its own tiny-matrix saturation path.
+- Added op-type-specific floors for `Meta`, `Add`, `Mul`, and `Sigmoid`, which materially reduced the systematic underprediction on small operators.
+- Added input-count-aware dispatch floor for `Concat`, which reduced small-concat underprediction while keeping the streaming copy path intact.
+- Tightened `Gather` by introducing a reuse-penalty interpolation between `n_unique_idx` and `n_req`, after observing that the old dataset fallback estimated `n_req / n_unique_idx` at roughly `28x` on average and therefore overstated cache reuse.
+- Lowered the Kunpeng family random-access bandwidth prior from the original optimistic default and kept the existing retry-1 cache-level latency fix, improving Gather without making measured microbench data mandatory.
+
+Validation run:
+- Static checks:
+  - `python3 -m py_compile /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/operators_v2.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/family_priors.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/feature_extractors_v2.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/service_curves.py`
+- Real-dataset evaluation, successive retries:
+  - hybrid retry:
+    - `python3 /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_zero_shot_eval.py --dataset /data/qc/dlrm/ORT/single_op_stage1_mlp/artifacts/latest/dataset_all_78910_nodrop/dataset_full.csv --hardware-profile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/hardware_profile/kunpeng920_single_numa.yaml --split test --output-dir /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/cross_hw_v2_validation_dataset_all_78910_nodrop_hybrid/zero_shot_test`
+    - `python3 /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_few_shot_eval.py --dataset /data/qc/dlrm/ORT/single_op_stage1_mlp/artifacts/latest/dataset_all_78910_nodrop/dataset_full.csv --hardware-profile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/hardware_profile/kunpeng920_single_numa.yaml --split test --k 16 --output-dir /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/cross_hw_v2_validation_dataset_all_78910_nodrop_hybrid/few_shot_k16_test`
+    - observed:
+      - `K=0 MAPE = 0.5402`
+      - `K=16 holdout MAPE = 0.5041`
+  - hybrid retry 2:
+    - `python3 /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_zero_shot_eval.py --dataset /data/qc/dlrm/ORT/single_op_stage1_mlp/artifacts/latest/dataset_all_78910_nodrop/dataset_full.csv --hardware-profile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/hardware_profile/kunpeng920_single_numa.yaml --split test --output-dir /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/cross_hw_v2_validation_dataset_all_78910_nodrop_hybrid2/zero_shot_test`
+    - `python3 /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_few_shot_eval.py --dataset /data/qc/dlrm/ORT/single_op_stage1_mlp/artifacts/latest/dataset_all_78910_nodrop/dataset_full.csv --hardware-profile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/hardware_profile/kunpeng920_single_numa.yaml --split test --k 16 --output-dir /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/cross_hw_v2_validation_dataset_all_78910_nodrop_hybrid2/few_shot_k16_test`
+    - observed:
+      - `K=0 MAPE = 0.5057`
+      - `K=16 holdout MAPE = 0.4686`
+  - hybrid retry 3:
+    - `python3 /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_zero_shot_eval.py --dataset /data/qc/dlrm/ORT/single_op_stage1_mlp/artifacts/latest/dataset_all_78910_nodrop/dataset_full.csv --hardware-profile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/hardware_profile/kunpeng920_single_numa.yaml --split test --output-dir /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/cross_hw_v2_validation_dataset_all_78910_nodrop_hybrid3/zero_shot_test`
+    - `python3 /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_few_shot_eval.py --dataset /data/qc/dlrm/ORT/single_op_stage1_mlp/artifacts/latest/dataset_all_78910_nodrop/dataset_full.csv --hardware-profile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/hardware_profile/kunpeng920_single_numa.yaml --split test --k 16 --output-dir /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/cross_hw_v2_validation_dataset_all_78910_nodrop_hybrid3/few_shot_k16_test`
+    - best observed metrics in this turn:
+      - `K=0 overall MAPE = 0.4970`
+      - `K=0 DWRE = 0.5336`
+      - `K=16 holdout MAPE = 0.4562`
+      - `K=16 holdout DWRE = 0.4249`
+      - `K=16` worst family MAPE still above target:
+        - `Gather = 0.6722`
+        - `Concat = 0.5401`
+        - `Meta = 0.5222`
+- Reference baseline remained the checked-in analytical artifact:
+  - `/data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/analytical_model/summary.json`
+  - grouped-holdout test:
+    - `weighted_family_mape = 0.2200`
+    - `duration_weighted_relative_error = 0.2172`
+
+Open risks:
+- This turn materially improved `cross_hw_v2` relative to the earlier retry (`K=16 holdout MAPE 0.6004 -> 0.4562`, `K=0 MAPE 0.7115 -> 0.4970`), but it still does not meet the requested thresholds and still does not beat the current analytical mainline.
+- The dominant remaining blocker is `Gather`: the old dataset lacks true per-sample unique-index statistics, so zero-shot and few-shot both still rely on a fallback occupancy-style estimate that leaves large, irreducible uncertainty in effective random-read traffic.
+- `Meta` and `Concat` now use practical floors, but their remaining row-mean MAPE suggests the current v2 control-path abstraction is still too coarse for low-duration operators on this dataset.

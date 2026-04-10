@@ -27,6 +27,13 @@ def _small_size_penalty(size_bytes: float, threshold_bytes: float) -> float:
     return size / (size + threshold)
 
 
+def effective_bandwidth(size_bytes: float, bw_inf_bytes_s: float, tau_start_us: float) -> float:
+    size = max(float(size_bytes), 0.0)
+    bw_inf = max(float(bw_inf_bytes_s), 1e-9)
+    tau_s = max(float(tau_start_us), 0.0) * 1e-6
+    return bw_inf * size / max(bw_inf * tau_s + size, 1e-9)
+
+
 def _curve_override(signature: dict[str, Any], curve_name: str) -> dict[str, Any] | None:
     override = signature.get("measured_override", {}) or {}
     value = override.get(curve_name)
@@ -66,6 +73,16 @@ def calibration(signature: dict[str, Any]) -> dict[str, float]:
 
 def platform_line_size(signature: dict[str, Any]) -> int:
     return int(signature.get("z_spec", {}).get("platform", {}).get("line_size_bytes", 64))
+
+
+def issue_slots_per_us(signature: dict[str, Any], threads: int) -> float:
+    threads = _clip_threads(signature, threads)
+    spec = signature.get("z_spec", {}) or {}
+    platform = spec.get("platform", {}) or {}
+    pipeline = spec.get("pipeline", {}) or {}
+    width = max(float(pipeline.get("width", 4.0)), 1.0)
+    cpu_freq_hz = max(float(platform.get("cpu_freq_hz", 2.6e9)), 1e-9)
+    return width * cpu_freq_hz * 1e-6 * float(threads)
 
 
 def latency_us_for_working_set(signature: dict[str, Any], working_set_bytes: float) -> float:
