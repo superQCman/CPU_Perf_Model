@@ -298,3 +298,61 @@ Validation run:
 Open risks:
 - This change adds a compatible ingestion path, not a full standalone operator execution runner; the user still needs an upstream sweep process that writes feature CSVs, `op_shapes`, and per-combo profile timelines.
 - The current manifest contract assumes each standalone source can still provide per-combo `branch_parallel_op_timeline.csv` labels and enough shape metadata for `feature_engineering.py`; if a future standalone runner omits those sidecars, a second-stage adapter will still be needed.
+
+### 2026-04-10 - Add all-op standalone sweep generation for CPU perf model training
+
+Request summary:
+- Implement a standalone single-op sweep path that no longer depends on DLRM cases.
+- Cover the current operator families directly so the generated samples can be folded into `CPU_Perf_Model` training with higher feature diversity and the same final dataset contract.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cli.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/dataset_builder.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/standalone_sweep.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/STANDALONE_OP_DATASET_CONTRACT.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+
+Behavior changes:
+- Added a new `standalone` CLI command that generates standalone ONNX models, runs ORT CPU profiling, synthesizes the required sidecars, emits a manifest, and can optionally build the final training dataset in one step.
+- Added first-class standalone coverage for:
+  - `Add`
+  - `Mul`
+  - `Relu`
+  - `Sigmoid`
+  - `Gemm`
+  - `MatMul`
+  - `Concat`
+  - `Transpose`
+  - `Flatten`
+  - `Reshape`
+  - `Unsqueeze`
+  - `Shape`
+  - `ReduceSum`
+  - `Gather`
+- Each standalone combo now materializes:
+  - `models/<combo>.onnx`
+  - `features/<combo>.csv`
+  - `op_shapes/<combo>.csv`
+  - `onnx_profiles/<combo>/branch_parallel_op_timeline.csv`
+  - `onnx_profiles/<combo>/branch_parallel_concurrency_segments.csv`
+  - `onnx_profiles/<combo>/branch_parallel_op_concurrency_segments.csv`
+  - `onnx_profiles/<combo>/cpu_node_events.csv`
+  - `logs/<combo>/run_ort.log`
+- Updated the standalone feature rows to follow the `no_trace` dialect cleanly, avoiding accidental `trace` detection from `trace_op_name`.
+- Fixed manifest-backed dataset assembly so stage-2 feature generation reads the correct per-combo profile directory from `profile_root`.
+- Disabled ORT graph optimizations inside the standalone profiler sessions so lightweight ops such as `Shape` remain visible in CPU profile outputs instead of being folded away before execution.
+
+Validation run:
+- `python3 -m py_compile /data/qc/dlrm/ORT/CPU_Perf_Model/cli.py /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/dataset_builder.py /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/standalone_sweep.py`
+- `git -C /data/qc/dlrm/ORT/CPU_Perf_Model diff --check`
+- `conda run -n ort python -c "import onnx, onnxruntime, numpy, pandas; print('ok')"`
+- Single-op smoke test:
+  - `conda run -n ort python /data/qc/dlrm/ORT/CPU_Perf_Model/cli.py standalone --output-root /tmp/cpu_perf_model_standalone_smoke --ops Add --thread-values 1 --max-combos-per-op 1 --warmup-runs 1 --num-batches 3 --dataset-output-dir /tmp/cpu_perf_model_standalone_dataset_smoke`
+- Multi-op smoke test:
+  - `conda run -n ort python /data/qc/dlrm/ORT/CPU_Perf_Model/cli.py standalone --output-root /tmp/cpu_perf_model_standalone_smoke_multi --ops Add Gather ReduceSum Gemm Concat Transpose --thread-values 1 --max-combos-per-op 1 --warmup-runs 1 --num-batches 3 --dataset-output-dir /tmp/cpu_perf_model_standalone_dataset_smoke_multi`
+- All-op smoke test:
+  - `conda run -n ort python /data/qc/dlrm/ORT/CPU_Perf_Model/cli.py standalone --output-root /tmp/cpu_perf_model_standalone_smoke_all --ops all --thread-values 1 --max-combos-per-op 1 --warmup-runs 1 --num-batches 3 --dataset-output-dir /tmp/cpu_perf_model_standalone_dataset_smoke_all`
+
+Open risks:
+- The standalone generator currently prioritizes broad operator and shape/parameter coverage over precise workload realism; it is suitable for expanding support coverage, but some ops will still benefit from future distribution tuning once real transfer gaps are measured.
+- The generated combo grids are intentionally capped by `--max-combos-per-op`; a large production sweep should increase that cap and likely vary `--thread-values` beyond the smoke-test default to improve concurrency-related generalization.

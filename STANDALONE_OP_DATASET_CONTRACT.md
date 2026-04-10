@@ -14,6 +14,26 @@ python ORT/CPU_Perf_Model/cli.py dataset \
 
 manifest 模式下，builder 不再要求数据必须位于 `features_extensible_case_*` / `sweep_runs_extensible_*`。
 
+如果希望直接生成 standalone 单算子 sweep source，再自动汇总成兼容数据集，可使用：
+
+```bash
+python ORT/CPU_Perf_Model/cli.py standalone \
+  --output-root ORT/CPU_Perf_Model/artifacts/latest/standalone_sources \
+  --ops all \
+  --thread-values 1,2,4,8 \
+  --max-combos-per-op 32 \
+  --num-batches 5 \
+  --dataset-output-dir ORT/CPU_Perf_Model/artifacts/latest/standalone_dataset_all_ops
+```
+
+这个命令会：
+
+1. 为当前支持的 standalone op family 生成单算子 ONNX
+2. 运行 ORT CPU profiling
+3. 导出 `features/`、`op_shapes/`、`onnx_profiles/`、`logs/`
+4. 自动写出 `standalone_source_manifest.json`
+5. 可选继续构建最终 `dataset_full.csv`
+
 ## Manifest Schema
 
 manifest 可以是 JSON array，也可以是：

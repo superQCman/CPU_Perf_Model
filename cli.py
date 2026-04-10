@@ -40,6 +40,8 @@ from cpu_perf_model.single_fair import (
     infer_fair_single_model,
     train_fair_single_model,
 )
+from cpu_perf_model.standalone_sweep import DEFAULT_OPS as STANDALONE_DEFAULT_OPS
+from cpu_perf_model.standalone_sweep import run_standalone_sweep
 
 CLASSED_DEFAULT_HIDDEN_LAYERS = "128,128,128,128,128"
 CLASSED_DEFAULT_MAX_ITER = 300
@@ -382,6 +384,35 @@ def _run_report_from_args(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def _parse_thread_values(text: str) -> list[int]:
+    values = []
+    for token in str(text).split(","):
+        stripped = token.strip()
+        if stripped:
+            values.append(int(stripped))
+    if not values:
+        raise ValueError("At least one thread value is required")
+    return values
+
+
+def _run_standalone_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    return run_standalone_sweep(
+        output_root=Path(args.output_root),
+        requested_ops=list(args.ops or ["all"]),
+        thread_values=_parse_thread_values(args.thread_values),
+        max_combos_per_op=args.max_combos_per_op,
+        warmup_runs=args.warmup_runs,
+        num_batches=args.num_batches,
+        dataset_output_dir=Path(args.dataset_output_dir) if args.dataset_output_dir else None,
+        feature_dialect=args.feature_dialect,
+        hardware_profile_path=_prepare_hardware_profile(Path(args.output_root), args.hardware_json),
+        drop_first_profile_batch=args.drop_first_profile_batch,
+        profile_instability_metric=args.profile_instability_metric,
+        profile_instability_threshold=args.profile_instability_threshold,
+        disable_profile_stability_filter=args.disable_profile_stability_filter,
+    )
+
+
 def _run_all_from_args(args: argparse.Namespace) -> dict[str, Any]:
     dataset_payload = _build_dataset_from_args(args)
     dataset_root = Path(dataset_payload["dataset_root"])
@@ -542,6 +573,29 @@ def build_parser() -> argparse.ArgumentParser:
     report_parser.add_argument("--skip-timelines", action="store_true")
     report_parser.add_argument("--only", choices=["all", "single_op", "e2e"], default="all")
 
+    standalone_parser = subparsers.add_parser(
+        "standalone",
+        help="Generate standalone single-op sweep sources and optionally build a compatible dataset.",
+    )
+    standalone_parser.add_argument("--output-root", required=True)
+    standalone_parser.add_argument(
+        "--ops",
+        nargs="*",
+        default=["all"],
+        help=f"Subset of ops to generate. Default covers all: {', '.join(STANDALONE_DEFAULT_OPS)}",
+    )
+    standalone_parser.add_argument("--thread-values", default="1,2,4,8")
+    standalone_parser.add_argument("--max-combos-per-op", type=int, default=32)
+    standalone_parser.add_argument("--warmup-runs", type=int, default=2)
+    standalone_parser.add_argument("--num-batches", type=int, default=5)
+    standalone_parser.add_argument("--dataset-output-dir", default="")
+    standalone_parser.add_argument("--feature-dialect", default="no_trace")
+    standalone_parser.add_argument("--hardware-json", default="")
+    standalone_parser.add_argument("--drop-first-profile-batch", type=_bool_flag, default=True)
+    standalone_parser.add_argument("--profile-instability-metric", default="last2_range_ratio")
+    standalone_parser.add_argument("--profile-instability-threshold", type=float, default=2.0)
+    standalone_parser.add_argument("--disable-profile-stability-filter", action="store_true")
+
     run_parser = subparsers.add_parser("run", help="Run the full CPU_Perf_Model chain.")
     run_parser.add_argument("--dataset-root", default="")
     run_parser.add_argument("--output-dir", default=str(DEFAULT_DATASET_ROOT))
@@ -615,6 +669,8 @@ def main() -> None:
         payload = _run_pipeline_from_args(args)
     elif args.command == "report":
         payload = _run_report_from_args(args)
+    elif args.command == "standalone":
+        payload = _run_standalone_from_args(args)
     elif args.command == "run":
         payload = _run_all_from_args(args)
     else:

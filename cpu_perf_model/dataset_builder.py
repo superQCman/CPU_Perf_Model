@@ -437,6 +437,12 @@ def profile_timeline_path_for_combo(case_meta: dict[str, Any], combo: str) -> Pa
     return case_meta["sweep_dir"] / "onnx_profiles" / combo / "branch_parallel_op_timeline.csv"
 
 
+def combo_profile_dir_for_combo(case_meta: dict[str, Any], combo: str) -> Path:
+    if "profile_root" in case_meta:
+        return Path(case_meta["profile_root"]) / combo
+    return case_meta["sweep_dir"] / "onnx_profiles" / combo
+
+
 def run_log_path_for_combo(case_meta: dict[str, Any], combo: str) -> Path:
     if "log_root" in case_meta:
         return Path(case_meta["log_root"]) / combo / "run_ort.log"
@@ -607,7 +613,7 @@ def build_rows_for_feature_csv(
     df = add_engineered_features(df)
     df = build_stage2_candidate_feature_frame(
         df,
-        combo_profile_dir=case_meta["sweep_dir"] / "onnx_profiles" / combo,
+        combo_profile_dir=combo_profile_dir_for_combo(case_meta, combo),
         hardware_profile_path=hardware_profile_path,
     )
     profile_stats_df = load_profile_label_stats(

@@ -1,0 +1,1062 @@
+from __future__ import annotations
+
+import csv
+import json
+import shutil
+from dataclasses import dataclass
+from itertools import product
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .dataset_builder import DEFAULT_SPLIT_RATIOS, build_dataset
+
+
+DTYPE_TO_TENSOR_PROTO = {
+    "float32": 1,
+    "uint8": 2,
+    "int8": 3,
+    "uint16": 4,
+    "int16": 5,
+    "int32": 6,
+    "int64": 7,
+    "bool": 9,
+    "float16": 10,
+    "double": 11,
+    "uint32": 12,
+    "uint64": 13,
+}
+
+OUTPUT_DTYPE_BY_OP = {
+    "Shape": "int64",
+}
+
+DEFAULT_OPS = (
+    "Add",
+    "Mul",
+    "Relu",
+    "Sigmoid",
+    "Gemm",
+    "MatMul",
+    "Concat",
+    "Transpose",
+    "Flatten",
+    "Reshape",
+    "Unsqueeze",
+    "Shape",
+    "ReduceSum",
+    "Gather",
+)
+
+
+@dataclass(frozen=True)
+class ValueSpec:
+    name: str
+    dtype: str
+    shape: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class InitializerSpec:
+    name: str
+    array: np.ndarray
+
+
+@dataclass(frozen=True)
+class StandaloneOpCase:
+    source_name: str
+    combo_name: str
+    op_type: str
+    batch_size: int
+    num_indices_per_lookup: int
+    num_threads: int
+    node_name: str
+    graph_inputs: tuple[ValueSpec, ...]
+    initializers: tuple[InitializerSpec, ...]
+    node_inputs: tuple[str, ...]
+    output_name: str
+    output_dtype: str
+    output_shape: tuple[int, ...]
+    attrs: dict[str, Any]
+    input_feed: dict[str, np.ndarray]
+
+
+def _import_onnx() -> Any:
+    try:
+        import onnx
+        from onnx import helper, numpy_helper
+    except ImportError as exc:
+        raise ImportError("onnx is required for standalone operator sweep generation") from exc
+    return onnx, helper, numpy_helper
+
+
+def _import_onnxruntime() -> Any:
+    try:
+        import onnxruntime as ort
+    except ImportError as exc:
+        raise ImportError("onnxruntime is required for standalone operator sweep profiling") from exc
+    return ort
+
+
+def ensure_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def write_csv(rows: list[dict[str, Any]], path: Path) -> None:
+    ensure_dir(path.parent)
+    if not rows:
+        path.write_text("\n", encoding="utf-8")
+        return
+
+    fieldnames: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        for key in row.keys():
+            if key not in seen:
+                seen.add(key)
+                fieldnames.append(key)
+
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def dtype_size(dtype: str) -> int:
+    if dtype in {"float32", "int32", "uint32"}:
+        return 4
+    if dtype in {"float16", "int16", "uint16"}:
+        return 2
+    if dtype in {"int64", "uint64", "double"}:
+        return 8
+    if dtype in {"int8", "uint8", "bool"}:
+        return 1
+    raise ValueError(f"Unsupported dtype: {dtype}")
+
+
+def shape_to_text(shape: tuple[int, ...]) -> str:
+    return json.dumps([int(dim) for dim in shape])
+
+
+def element_count(shape: tuple[int, ...]) -> int:
+    count = 1
+    for dim in shape:
+        count *= int(dim)
+    return count
+
+
+def tensor_bytes(shape: tuple[int, ...], dtype: str) -> int:
+    return int(element_count(shape) * dtype_size(dtype))
+
+
+def combo_name(op_type: str, params: dict[str, Any]) -> str:
+    pieces = [op_type.lower()]
+    for key, value in params.items():
+        if isinstance(value, (list, tuple)):
+            value_text = "x".join(str(item) for item in value)
+        else:
+            value_text = str(value)
+        pieces.append(f"{key}{value_text}".replace("/", "_"))
+    return "_".join(pieces)
+
+
+def input_array(shape: tuple[int, ...], dtype: str, seed: int) -> np.ndarray:
+    rng = np.random.RandomState(seed)
+    if dtype == "float32":
+        return rng.standard_normal(size=shape).astype(np.float32)
+    if dtype == "int64":
+        return rng.randint(0, 16, size=shape, dtype=np.int64)
+    raise ValueError(f"Unsupported input dtype: {dtype}")
+
+
+def _base_source_name(op_type: str) -> str:
+    return f"standalone_{op_type.lower()}_v1"
+
+
+def _placeholder_arch_metadata() -> tuple[str, str, str]:
+    return ("standalone", "standalone", "standalone")
+
+
+def generate_add_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+    cases: list[StandaloneOpCase] = []
+    shape_pairs = [
+        ((128, 64), (128, 64)),
+        ((256, 128), (1, 128)),
+        ((64, 32, 16), (1, 32, 16)),
+        ((32, 16, 8, 4), (1, 16, 1, 4)),
+    ]
+    for (shape, rhs), threads in product(shape_pairs, thread_values):
+        params = {"b": shape[0], "i": shape[-1], "r": len(shape), "t": threads}
+        combo = combo_name("Add", params)
+        lhs_name = "lhs"
+        rhs_name = "rhs"
+        output_shape = np.broadcast_shapes(shape, rhs)
+        cases.append(
+            StandaloneOpCase(
+                source_name=_base_source_name("Add"),
+                combo_name=combo,
+                op_type="Add",
+                batch_size=int(shape[0]),
+                num_indices_per_lookup=int(shape[-1]),
+                num_threads=threads,
+                node_name="/Add",
+                graph_inputs=(
+                    ValueSpec(lhs_name, "float32", tuple(shape)),
+                    ValueSpec(rhs_name, "float32", tuple(rhs)),
+                ),
+                initializers=(),
+                node_inputs=(lhs_name, rhs_name),
+                output_name="y",
+                output_dtype="float32",
+                output_shape=tuple(int(dim) for dim in output_shape),
+                attrs={},
+                input_feed={
+                    lhs_name: input_array(tuple(shape), "float32", seed=len(cases) * 7 + 1),
+                    rhs_name: input_array(tuple(rhs), "float32", seed=len(cases) * 7 + 2),
+                },
+            )
+        )
+    return cases
+
+
+def generate_mul_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+    cases: list[StandaloneOpCase] = []
+    shape_pairs = [
+        ((128, 64), (128, 64)),
+        ((256, 128), (1, 128)),
+        ((64, 32, 16), (1, 32, 16)),
+        ((32, 16, 8, 4), (1, 16, 1, 4)),
+    ]
+    for (shape, rhs), threads in product(shape_pairs, thread_values):
+        output_shape = np.broadcast_shapes(shape, rhs)
+        params = {"b": shape[0], "i": shape[-1], "r": len(shape), "t": threads}
+        combo = combo_name("Mul", params)
+        cases.append(
+            StandaloneOpCase(
+                source_name=_base_source_name("Mul"),
+                combo_name=combo,
+                op_type="Mul",
+                batch_size=int(shape[0]),
+                num_indices_per_lookup=int(shape[-1]),
+                num_threads=threads,
+                node_name="/Mul",
+                graph_inputs=(
+                    ValueSpec("lhs", "float32", tuple(shape)),
+                    ValueSpec("rhs", "float32", tuple(rhs)),
+                ),
+                initializers=(),
+                node_inputs=("lhs", "rhs"),
+                output_name="y",
+                output_dtype="float32",
+                output_shape=tuple(int(dim) for dim in output_shape),
+                attrs={},
+                input_feed={
+                    "lhs": input_array(tuple(shape), "float32", seed=len(cases) * 11 + 1),
+                    "rhs": input_array(tuple(rhs), "float32", seed=len(cases) * 11 + 2),
+                },
+            )
+        )
+    return cases
+
+
+def generate_unary_cases(op_type: str, thread_values: list[int]) -> list[StandaloneOpCase]:
+    cases: list[StandaloneOpCase] = []
+    shapes = [(128, 64), (256, 128), (64, 32, 16), (32, 16, 8, 4)]
+    for shape, threads in product(shapes, thread_values):
+        params = {"b": shape[0], "i": shape[-1], "r": len(shape), "t": threads}
+        combo = combo_name(op_type, params)
+        cases.append(
+            StandaloneOpCase(
+                source_name=_base_source_name(op_type),
+                combo_name=combo,
+                op_type=op_type,
+                batch_size=int(shape[0]),
+                num_indices_per_lookup=int(shape[-1]),
+                num_threads=threads,
+                node_name=f"/{op_type}",
+                graph_inputs=(ValueSpec("x", "float32", tuple(shape)),),
+                initializers=(),
+                node_inputs=("x",),
+                output_name="y",
+                output_dtype="float32",
+                output_shape=tuple(shape),
+                attrs={},
+                input_feed={"x": input_array(tuple(shape), "float32", seed=len(cases) * 13 + 1)},
+            )
+        )
+    return cases
+
+
+def generate_matmul_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+    cases: list[StandaloneOpCase] = []
+    dims = [
+        (128, 64, 32),
+        (256, 128, 64),
+        (512, 256, 128),
+        (1024, 64, 256),
+    ]
+    for (m, k, n), threads in product(dims, thread_values):
+        params = {"m": m, "k": k, "n": n, "t": threads}
+        combo = combo_name("MatMul", params)
+        cases.append(
+            StandaloneOpCase(
+                source_name=_base_source_name("MatMul"),
+                combo_name=combo,
+                op_type="MatMul",
+                batch_size=m,
+                num_indices_per_lookup=k,
+                num_threads=threads,
+                node_name="/MatMul",
+                graph_inputs=(
+                    ValueSpec("lhs", "float32", (m, k)),
+                    ValueSpec("rhs", "float32", (k, n)),
+                ),
+                initializers=(),
+                node_inputs=("lhs", "rhs"),
+                output_name="y",
+                output_dtype="float32",
+                output_shape=(m, n),
+                attrs={},
+                input_feed={
+                    "lhs": input_array((m, k), "float32", seed=len(cases) * 17 + 1),
+                    "rhs": input_array((k, n), "float32", seed=len(cases) * 17 + 2),
+                },
+            )
+        )
+    return cases
+
+
+def generate_gemm_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+    cases: list[StandaloneOpCase] = []
+    dims = [
+        (128, 64, 32),
+        (256, 128, 64),
+        (512, 256, 128),
+        (1024, 64, 256),
+    ]
+    transb_values = [0, 1]
+    for (m, k, n), transb, threads in product(dims, transb_values, thread_values):
+        b_shape = (n, k) if transb else (k, n)
+        bias = np.ones((n,), dtype=np.float32)
+        params = {"m": m, "k": k, "n": n, "tb": transb, "t": threads}
+        combo = combo_name("Gemm", params)
+        cases.append(
+            StandaloneOpCase(
+                source_name=_base_source_name("Gemm"),
+                combo_name=combo,
+                op_type="Gemm",
+                batch_size=m,
+                num_indices_per_lookup=k,
+                num_threads=threads,
+                node_name="/Gemm",
+                graph_inputs=(
+                    ValueSpec("a", "float32", (m, k)),
+                    ValueSpec("b", "float32", b_shape),
+                ),
+                initializers=(InitializerSpec("c", bias),),
+                node_inputs=("a", "b", "c"),
+                output_name="y",
+                output_dtype="float32",
+                output_shape=(m, n),
+                attrs={"transB": int(transb)},
+                input_feed={
+                    "a": input_array((m, k), "float32", seed=len(cases) * 19 + 1),
+                    "b": input_array(b_shape, "float32", seed=len(cases) * 19 + 2),
+                },
+            )
+        )
+    return cases
+
+
+def generate_concat_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+    cases: list[StandaloneOpCase] = []
+    configs = [
+        ((128, 32), (128, 32), 1),
+        ((256, 64), (256, 128), 1),
+        ((64, 16, 32), (64, 16, 64), 2),
+        ((32, 8, 16, 4), (32, 8, 16, 8), 3),
+    ]
+    input_counts = [2, 3]
+    for (left_shape, right_shape, axis), input_count, threads in product(configs, input_counts, thread_values):
+        input_shapes = [left_shape, right_shape]
+        if input_count == 3:
+            input_shapes.append(right_shape)
+        names = tuple(f"x{i}" for i in range(len(input_shapes)))
+        output_dims = list(left_shape)
+        output_dims[axis] = sum(shape[axis] for shape in input_shapes)
+        params = {"b": left_shape[0], "i": left_shape[-1], "axis": axis, "n": input_count, "t": threads}
+        combo = combo_name("Concat", params)
+        cases.append(
+            StandaloneOpCase(
+                source_name=_base_source_name("Concat"),
+                combo_name=combo,
+                op_type="Concat",
+                batch_size=int(left_shape[0]),
+                num_indices_per_lookup=int(left_shape[-1]),
+                num_threads=threads,
+                node_name="/Concat",
+                graph_inputs=tuple(ValueSpec(name, "float32", tuple(shape)) for name, shape in zip(names, input_shapes)),
+                initializers=(),
+                node_inputs=names,
+                output_name="y",
+                output_dtype="float32",
+                output_shape=tuple(output_dims),
+                attrs={"axis": axis},
+                input_feed={
+                    name: input_array(tuple(shape), "float32", seed=len(cases) * 23 + index + 1)
+                    for index, (name, shape) in enumerate(zip(names, input_shapes))
+                },
+            )
+        )
+    return cases
+
+
+def generate_transpose_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+    cases: list[StandaloneOpCase] = []
+    configs = [
+        ((128, 64), (1, 0)),
+        ((64, 32, 16), (1, 0, 2)),
+        ((32, 8, 16, 4), (0, 2, 3, 1)),
+        ((16, 8, 4, 2), (3, 2, 1, 0)),
+    ]
+    for (shape, perm), threads in product(configs, thread_values):
+        output_shape = tuple(shape[index] for index in perm)
+        params = {"b": shape[0], "i": shape[-1], "p": "".join(str(x) for x in perm), "t": threads}
+        combo = combo_name("Transpose", params)
+        cases.append(
+            StandaloneOpCase(
+                source_name=_base_source_name("Transpose"),
+                combo_name=combo,
+                op_type="Transpose",
+                batch_size=int(shape[0]),
+                num_indices_per_lookup=int(shape[-1]),
+                num_threads=threads,
+                node_name="/Transpose",
+                graph_inputs=(ValueSpec("x", "float32", tuple(shape)),),
+                initializers=(),
+                node_inputs=("x",),
+                output_name="y",
+                output_dtype="float32",
+                output_shape=output_shape,
+                attrs={"perm": list(perm)},
+                input_feed={"x": input_array(tuple(shape), "float32", seed=len(cases) * 29 + 1)},
+            )
+        )
+    return cases
+
+
+def generate_flatten_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+    cases: list[StandaloneOpCase] = []
+    configs = [((64, 32, 16), 1), ((32, 8, 16, 4), 2), ((16, 4, 8, 8), 3)]
+    for (shape, axis), threads in product(configs, thread_values):
+        left = element_count(shape[:axis])
+        right = element_count(shape[axis:])
+        params = {"b": shape[0], "i": shape[-1], "a": axis, "t": threads}
+        combo = combo_name("Flatten", params)
+        cases.append(
+            StandaloneOpCase(
+                source_name=_base_source_name("Flatten"),
+                combo_name=combo,
+                op_type="Flatten",
+                batch_size=int(shape[0]),
+                num_indices_per_lookup=int(shape[-1]),
+                num_threads=threads,
+                node_name="/Flatten",
+                graph_inputs=(ValueSpec("x", "float32", tuple(shape)),),
+                initializers=(),
+                node_inputs=("x",),
+                output_name="y",
+                output_dtype="float32",
+                output_shape=(left, right),
+                attrs={"axis": axis},
+                input_feed={"x": input_array(tuple(shape), "float32", seed=len(cases) * 31 + 1)},
+            )
+        )
+    return cases
+
+
+def generate_reshape_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+    cases: list[StandaloneOpCase] = []
+    configs = [
+        ((64, 32, 16), (64, 512)),
+        ((32, 8, 16, 4), (32, 128, 16)),
+        ((16, 4, 8, 8), (16, 4, 64)),
+        ((128, 64), (128, 8, 8)),
+    ]
+    for (input_shape, target_shape), threads in product(configs, thread_values):
+        shape_init = np.asarray(target_shape, dtype=np.int64)
+        params = {"b": input_shape[0], "i": input_shape[-1], "r": len(target_shape), "t": threads}
+        combo = combo_name("Reshape", params)
+        cases.append(
+            StandaloneOpCase(
+                source_name=_base_source_name("Reshape"),
+                combo_name=combo,
+                op_type="Reshape",
+                batch_size=int(input_shape[0]),
+                num_indices_per_lookup=int(input_shape[-1]),
+                num_threads=threads,
+                node_name="/Reshape",
+                graph_inputs=(ValueSpec("x", "float32", tuple(input_shape)),),
+                initializers=(InitializerSpec("shape", shape_init),),
+                node_inputs=("x", "shape"),
+                output_name="y",
+                output_dtype="float32",
+                output_shape=tuple(target_shape),
+                attrs={},
+                input_feed={"x": input_array(tuple(input_shape), "float32", seed=len(cases) * 37 + 1)},
+            )
+        )
+    return cases
+
+
+def generate_unsqueeze_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+    cases: list[StandaloneOpCase] = []
+    configs = [((128, 64), (0,)), ((64, 32, 16), (1, 3)), ((32, 16), (2,))]
+    for (input_shape, axes), threads in product(configs, thread_values):
+        output_shape = list(input_shape)
+        for axis in sorted(axes):
+            output_shape.insert(axis, 1)
+        axes_init = np.asarray(axes, dtype=np.int64)
+        params = {"b": input_shape[0], "i": input_shape[-1], "a": "x".join(str(x) for x in axes), "t": threads}
+        combo = combo_name("Unsqueeze", params)
+        cases.append(
+            StandaloneOpCase(
+                source_name=_base_source_name("Unsqueeze"),
+                combo_name=combo,
+                op_type="Unsqueeze",
+                batch_size=int(input_shape[0]),
+                num_indices_per_lookup=int(input_shape[-1]),
+                num_threads=threads,
+                node_name="/Unsqueeze",
+                graph_inputs=(ValueSpec("x", "float32", tuple(input_shape)),),
+                initializers=(InitializerSpec("axes", axes_init),),
+                node_inputs=("x", "axes"),
+                output_name="y",
+                output_dtype="float32",
+                output_shape=tuple(output_shape),
+                attrs={},
+                input_feed={"x": input_array(tuple(input_shape), "float32", seed=len(cases) * 41 + 1)},
+            )
+        )
+    return cases
+
+
+def generate_shape_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+    cases: list[StandaloneOpCase] = []
+    shapes = [(128, 64), (64, 32, 16), (32, 16, 8, 4)]
+    for shape, threads in product(shapes, thread_values):
+        params = {"b": shape[0], "i": shape[-1], "r": len(shape), "t": threads}
+        combo = combo_name("Shape", params)
+        cases.append(
+            StandaloneOpCase(
+                source_name=_base_source_name("Shape"),
+                combo_name=combo,
+                op_type="Shape",
+                batch_size=int(shape[0]),
+                num_indices_per_lookup=int(shape[-1]),
+                num_threads=threads,
+                node_name="/Shape",
+                graph_inputs=(ValueSpec("x", "float32", tuple(shape)),),
+                initializers=(),
+                node_inputs=("x",),
+                output_name="y",
+                output_dtype="int64",
+                output_shape=(len(shape),),
+                attrs={},
+                input_feed={"x": input_array(tuple(shape), "float32", seed=len(cases) * 43 + 1)},
+            )
+        )
+    return cases
+
+
+def generate_reducesum_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+    cases: list[StandaloneOpCase] = []
+    configs = [
+        ((128, 64), (1,), 1),
+        ((64, 32, 16), (1,), 0),
+        ((32, 8, 16, 4), (2, 3), 1),
+        ((16, 4, 8, 8), (1, 2), 0),
+    ]
+    for (input_shape, axes, keepdims), threads in product(configs, thread_values):
+        axes_set = set(axes)
+        output_shape = []
+        for index, dim in enumerate(input_shape):
+            if index in axes_set:
+                if keepdims:
+                    output_shape.append(1)
+            else:
+                output_shape.append(dim)
+        if not output_shape:
+            output_shape = [1]
+        axes_init = np.asarray(axes, dtype=np.int64)
+        params = {"b": input_shape[0], "i": input_shape[-1], "a": "x".join(str(x) for x in axes), "k": keepdims, "t": threads}
+        combo = combo_name("ReduceSum", params)
+        cases.append(
+            StandaloneOpCase(
+                source_name=_base_source_name("ReduceSum"),
+                combo_name=combo,
+                op_type="ReduceSum",
+                batch_size=int(input_shape[0]),
+                num_indices_per_lookup=int(input_shape[-1]),
+                num_threads=threads,
+                node_name="/ReduceSum",
+                graph_inputs=(ValueSpec("x", "float32", tuple(input_shape)),),
+                initializers=(InitializerSpec("axes", axes_init),),
+                node_inputs=("x", "axes"),
+                output_name="y",
+                output_dtype="float32",
+                output_shape=tuple(output_shape),
+                attrs={"keepdims": int(keepdims)},
+                input_feed={"x": input_array(tuple(input_shape), "float32", seed=len(cases) * 47 + 1)},
+            )
+        )
+    return cases
+
+
+def generate_gather_cases(thread_values: list[int]) -> list[StandaloneOpCase]:
+    cases: list[StandaloneOpCase] = []
+    configs = [
+        (4096, 64, 128, 16),
+        (8192, 128, 256, 32),
+        (16384, 256, 512, 64),
+        (32768, 64, 1024, 32),
+    ]
+    for (table_size, dim, batch_size, lookup_count), threads in product(configs, thread_values):
+        data_shape = (table_size, dim)
+        index_shape = (batch_size, lookup_count)
+        indices = np.arange(batch_size * lookup_count, dtype=np.int64).reshape(index_shape) % table_size
+        params = {"b": batch_size, "i": lookup_count, "tbl": table_size, "d": dim, "t": threads}
+        combo = combo_name("Gather", params)
+        cases.append(
+            StandaloneOpCase(
+                source_name=_base_source_name("Gather"),
+                combo_name=combo,
+                op_type="Gather",
+                batch_size=batch_size,
+                num_indices_per_lookup=lookup_count,
+                num_threads=threads,
+                node_name="/Gather",
+                graph_inputs=(
+                    ValueSpec("data", "float32", data_shape),
+                    ValueSpec("indices", "int64", index_shape),
+                ),
+                initializers=(),
+                node_inputs=("data", "indices"),
+                output_name="y",
+                output_dtype="float32",
+                output_shape=(batch_size, lookup_count, dim),
+                attrs={"axis": 0},
+                input_feed={
+                    "data": input_array(data_shape, "float32", seed=len(cases) * 53 + 1),
+                    "indices": indices,
+                },
+            )
+        )
+    return cases
+
+
+CASE_GENERATORS = {
+    "Add": generate_add_cases,
+    "Mul": generate_mul_cases,
+    "Relu": lambda thread_values: generate_unary_cases("Relu", thread_values),
+    "Sigmoid": lambda thread_values: generate_unary_cases("Sigmoid", thread_values),
+    "MatMul": generate_matmul_cases,
+    "Gemm": generate_gemm_cases,
+    "Concat": generate_concat_cases,
+    "Transpose": generate_transpose_cases,
+    "Flatten": generate_flatten_cases,
+    "Reshape": generate_reshape_cases,
+    "Unsqueeze": generate_unsqueeze_cases,
+    "Shape": generate_shape_cases,
+    "ReduceSum": generate_reducesum_cases,
+    "Gather": generate_gather_cases,
+}
+
+
+def build_cases(op_types: list[str], thread_values: list[int], max_combos_per_op: int) -> dict[str, list[StandaloneOpCase]]:
+    cases_by_source: dict[str, list[StandaloneOpCase]] = {}
+    for op_type in op_types:
+        if op_type not in CASE_GENERATORS:
+            raise ValueError(f"Unsupported standalone op type: {op_type}")
+        op_cases = CASE_GENERATORS[op_type](thread_values)
+        if max_combos_per_op > 0:
+            op_cases = op_cases[:max_combos_per_op]
+        cases_by_source[_base_source_name(op_type)] = op_cases
+    return cases_by_source
+
+
+def save_model(case: StandaloneOpCase, model_path: Path) -> None:
+    onnx, helper, numpy_helper = _import_onnx()
+
+    inputs = [
+        helper.make_tensor_value_info(spec.name, DTYPE_TO_TENSOR_PROTO[spec.dtype], list(spec.shape))
+        for spec in case.graph_inputs
+    ]
+    outputs = [
+        helper.make_tensor_value_info(case.output_name, DTYPE_TO_TENSOR_PROTO[case.output_dtype], list(case.output_shape))
+    ]
+    node = helper.make_node(
+        case.op_type,
+        list(case.node_inputs),
+        [case.output_name],
+        name=case.node_name,
+        **case.attrs,
+    )
+    initializers = [numpy_helper.from_array(spec.array, name=spec.name) for spec in case.initializers]
+    graph = helper.make_graph([node], case.combo_name, inputs, outputs, initializer=initializers)
+    model = helper.make_model(graph, producer_name="cpu_perf_model_standalone", opset_imports=[helper.make_opsetid("", 13)])
+    model.ir_version = 11
+    onnx.checker.check_model(model)
+    ensure_dir(model_path.parent)
+    onnx.save_model(model, model_path)
+
+
+def build_op_shapes_rows(case: StandaloneOpCase) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    node_ref = f"0:{case.node_name}:{case.op_type}"
+    initializer_lookup = {spec.name: spec for spec in case.initializers}
+    for port_idx, input_name in enumerate(case.node_inputs):
+        if input_name in initializer_lookup:
+            spec = initializer_lookup[input_name]
+            producer = "initializer"
+            dtype = str(spec.array.dtype)
+            shape = tuple(int(dim) for dim in spec.array.shape)
+        else:
+            spec = next(graph_input for graph_input in case.graph_inputs if graph_input.name == input_name)
+            producer = "graph_input"
+            dtype = spec.dtype
+            shape = spec.shape
+        rows.append(
+            {
+                "node_idx": 0,
+                "node_name": case.node_name,
+                "op_type": case.op_type,
+                "tensor_role": "input",
+                "port_idx": port_idx,
+                "tensor_name": input_name,
+                "dtype": dtype,
+                "shape": shape_to_text(shape),
+                "is_dynamic": False,
+                "shape_source": "static",
+                "producer_node": producer,
+                "consumer_nodes": node_ref,
+            }
+        )
+    rows.append(
+        {
+            "node_idx": 0,
+            "node_name": case.node_name,
+            "op_type": case.op_type,
+            "tensor_role": "output",
+            "port_idx": 0,
+            "tensor_name": case.output_name,
+            "dtype": case.output_dtype,
+            "shape": shape_to_text(case.output_shape),
+            "is_dynamic": False,
+            "shape_source": "static",
+            "producer_node": node_ref,
+            "consumer_nodes": "",
+        }
+    )
+    return rows
+
+
+def parse_profile_events(profile_json: Path, expected_node_name: str) -> list[dict[str, Any]]:
+    events = json.loads(profile_json.read_text(encoding="utf-8"))
+    normalized = f"{expected_node_name}_kernel_time"
+    records: list[dict[str, Any]] = []
+    for event in events:
+        if event.get("cat") != "Node":
+            continue
+        name = str(event.get("name", ""))
+        args = event.get("args", {})
+        if args.get("provider") != "CPUExecutionProvider":
+            continue
+        if name not in {expected_node_name, normalized}:
+            continue
+        records.append(
+            {
+                "node_name": name,
+                "op_name": args.get("op_name", ""),
+                "node_index": int(args.get("node_index", 0)),
+                "provider": args.get("provider", ""),
+                "ts_us": float(event.get("ts", 0.0)),
+                "dur_us": float(event.get("dur", 0.0)),
+                "output_size": float(args.get("output_size", 0.0) or 0.0),
+                "activation_size": float(args.get("activation_size", 0.0) or 0.0),
+                "parameter_size": float(args.get("parameter_size", 0.0) or 0.0),
+                "input_type_shape": str(args.get("input_type_shape", [])),
+                "output_type_shape": str(args.get("output_type_shape", [])),
+                "thread_scheduling_stats": args.get("thread_scheduling_stats", {}),
+            }
+        )
+    return sorted(records, key=lambda row: row["ts_us"])
+
+
+def build_timeline_rows(records: list[dict[str, Any]], case: StandaloneOpCase) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for batch_idx, record in enumerate(records):
+        start_us = float(record["ts_us"])
+        dur_us = float(record["dur_us"])
+        rows.append(
+            {
+                "batch_idx": batch_idx,
+                "task_name": "standalone",
+                "op_name": case.op_type,
+                "node_name": record["node_name"],
+                "provider": record["provider"],
+                "lane": 0,
+                "start_us": start_us,
+                "end_us": start_us + dur_us,
+                "dur_us": dur_us,
+                "label": f"standalone:{case.op_type}",
+            }
+        )
+    return rows
+
+
+def build_single_concurrency_rows(timeline_rows: list[dict[str, Any]], case: StandaloneOpCase) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for row in timeline_rows:
+        rows.append(
+            {
+                "start_us": row["start_us"],
+                "end_us": row["end_us"],
+                "dur_us": row["dur_us"],
+                "concurrency": 1,
+                "labels": f"standalone:{case.op_type}",
+                "tasks": "standalone",
+                "providers": "CPUExecutionProvider",
+            }
+        )
+    return rows
+
+
+def build_feature_row(case: StandaloneOpCase, records: list[dict[str, Any]]) -> dict[str, Any]:
+    _, arch_mlp_bot, arch_mlp_top = _placeholder_arch_metadata()
+    first = records[0] if records else {}
+    output_size = float(first.get("output_size", 0.0) or 0.0)
+    activation_size = float(first.get("activation_size", 0.0) or 0.0)
+    parameter_size = float(first.get("parameter_size", 0.0) or 0.0)
+    if output_size <= 0:
+        output_size = float(tensor_bytes(case.output_shape, case.output_dtype))
+    if activation_size <= 0:
+        activation_size = float(
+            sum(tensor_bytes(spec.shape, spec.dtype) for spec in case.graph_inputs) + output_size
+        )
+    if parameter_size <= 0:
+        parameter_size = float(sum(spec.array.nbytes for spec in case.initializers))
+    avg_dur = float(np.mean([record["dur_us"] for record in records])) if records else 0.0
+
+    return {
+        "batch_size": case.batch_size,
+        "num_indices_per_lookup": case.num_indices_per_lookup,
+        "arch_embedding_size": "standalone",
+        "arch_mlp_bot": arch_mlp_bot,
+        "arch_mlp_top": arch_mlp_top,
+        "node_idx": 0,
+        "node_name": case.node_name,
+        "op_type": case.op_type,
+        "num_threads": case.num_threads,
+        "has_cpu_profile": 1,
+        "cpu_profile_missing_reason": "",
+        "dur_us": avg_dur,
+        "output_size": output_size,
+        "activation_size": activation_size,
+        "parameter_size": parameter_size,
+    }
+
+
+def create_session_options(ort: Any, num_threads: int, profiling: bool) -> Any:
+    options = ort.SessionOptions()
+    options.log_severity_level = 3
+    options.enable_profiling = profiling
+    options.intra_op_num_threads = int(num_threads)
+    options.inter_op_num_threads = 1
+    if hasattr(ort, "ExecutionMode"):
+        options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    if hasattr(ort, "GraphOptimizationLevel"):
+        # Keep lightweight shape-only ops visible in the CPU profile instead of
+        # letting graph rewrites fold them away before execution.
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    return options
+
+
+def profile_case(case: StandaloneOpCase, model_path: Path, profile_dir: Path, warmup_runs: int, num_batches: int) -> Path:
+    ort = _import_onnxruntime()
+
+    warmup_session = ort.InferenceSession(
+        str(model_path),
+        sess_options=create_session_options(ort, case.num_threads, profiling=False),
+        providers=["CPUExecutionProvider"],
+    )
+    for _ in range(max(0, warmup_runs)):
+        warmup_session.run(None, case.input_feed)
+
+    session = ort.InferenceSession(
+        str(model_path),
+        sess_options=create_session_options(ort, case.num_threads, profiling=True),
+        providers=["CPUExecutionProvider"],
+    )
+    for _ in range(max(1, num_batches)):
+        session.run(None, case.input_feed)
+    raw_profile = Path(session.end_profiling())
+    target_path = profile_dir / "ort_profile.json"
+    ensure_dir(profile_dir)
+    if raw_profile.exists():
+        shutil.move(str(raw_profile), str(target_path))
+    return target_path
+
+
+def materialize_case(case: StandaloneOpCase, source_root: Path, warmup_runs: int, num_batches: int) -> dict[str, Any]:
+    model_path = source_root / "models" / f"{case.combo_name}.onnx"
+    feature_csv = source_root / "features" / f"{case.combo_name}.csv"
+    op_shapes_csv = source_root / "op_shapes" / f"{case.combo_name}.csv"
+    profile_dir = source_root / "onnx_profiles" / case.combo_name
+    log_dir = source_root / "logs" / case.combo_name
+
+    save_model(case, model_path)
+    write_csv(build_op_shapes_rows(case), op_shapes_csv)
+    profile_json = profile_case(case, model_path, profile_dir, warmup_runs=warmup_runs, num_batches=num_batches)
+    records = parse_profile_events(profile_json, case.node_name)
+    if not records:
+        raise RuntimeError(f"No CPU profile node records were recovered for {case.combo_name}")
+
+    timeline_rows = build_timeline_rows(records, case)
+    write_csv(timeline_rows, profile_dir / "branch_parallel_op_timeline.csv")
+    concurrency_rows = build_single_concurrency_rows(timeline_rows, case)
+    write_csv(concurrency_rows, profile_dir / "branch_parallel_concurrency_segments.csv")
+    write_csv(concurrency_rows, profile_dir / "branch_parallel_op_concurrency_segments.csv")
+    write_csv(records, profile_dir / "cpu_node_events.csv")
+    write_csv([build_feature_row(case, records)], feature_csv)
+
+    ensure_dir(log_dir)
+    (log_dir / "run_ort.log").write_text(
+        f"Intra threads : {case.num_threads}\nProvider: CPUExecutionProvider\n",
+        encoding="utf-8",
+    )
+    return {
+        "combo_name": case.combo_name,
+        "model_path": str(model_path),
+        "feature_csv": str(feature_csv),
+        "op_shapes_csv": str(op_shapes_csv),
+        "profile_dir": str(profile_dir),
+        "profile_json": str(profile_json),
+    }
+
+
+def write_source_manifest(output_root: Path, source_roots: dict[str, Path]) -> Path:
+    sources = []
+    for source_name, source_root in sorted(source_roots.items()):
+        sources.append(
+            {
+                "source_name": source_name,
+                "case_id": source_name,
+                "source_mode": "standalone",
+                "feature_root": str(source_root / "features"),
+                "feature_glob": "*.csv",
+                "op_shapes_root": str(source_root / "op_shapes"),
+                "profile_root": str(source_root / "onnx_profiles"),
+                "log_root": str(source_root / "logs"),
+            }
+        )
+    manifest_path = output_root / "standalone_source_manifest.json"
+    manifest_path.write_text(json.dumps({"sources": sources}, indent=2, ensure_ascii=False), encoding="utf-8")
+    return manifest_path
+
+
+def resolve_ops(requested_ops: list[str]) -> list[str]:
+    if not requested_ops or requested_ops == ["all"]:
+        return list(DEFAULT_OPS)
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for item in requested_ops:
+        if item == "all":
+            for op in DEFAULT_OPS:
+                if op not in seen:
+                    resolved.append(op)
+                    seen.add(op)
+            continue
+        match = next((op for op in DEFAULT_OPS if op.lower() == item.lower()), None)
+        if match is None:
+            raise ValueError(f"Unsupported standalone op type: {item}")
+        if match not in seen:
+            resolved.append(match)
+            seen.add(match)
+    return resolved
+
+
+def run_standalone_sweep(
+    *,
+    output_root: Path,
+    requested_ops: list[str],
+    thread_values: list[int],
+    max_combos_per_op: int,
+    warmup_runs: int,
+    num_batches: int,
+    dataset_output_dir: Path | None,
+    feature_dialect: str,
+    hardware_profile_path: Path | None,
+    drop_first_profile_batch: bool,
+    profile_instability_metric: str,
+    profile_instability_threshold: float,
+    disable_profile_stability_filter: bool,
+) -> dict[str, Any]:
+    ops = resolve_ops(requested_ops)
+    cases_by_source = build_cases(ops, thread_values, max_combos_per_op=max_combos_per_op)
+    ensure_dir(output_root)
+
+    source_roots: dict[str, Path] = {}
+    materialized: dict[str, list[dict[str, Any]]] = {}
+    for source_name, cases in cases_by_source.items():
+        source_root = ensure_dir(output_root / source_name)
+        source_roots[source_name] = source_root
+        materialized[source_name] = []
+        for case in cases:
+            materialized[source_name].append(
+                materialize_case(case, source_root, warmup_runs=warmup_runs, num_batches=num_batches)
+            )
+
+    manifest_path = write_source_manifest(output_root, source_roots)
+    sweep_summary = {
+        "output_root": str(output_root),
+        "ops": ops,
+        "thread_values": list(thread_values),
+        "max_combos_per_op": int(max_combos_per_op),
+        "warmup_runs": int(warmup_runs),
+        "num_batches": int(num_batches),
+        "source_count": len(source_roots),
+        "combo_count_by_source": {source: len(items) for source, items in materialized.items()},
+        "source_manifest": str(manifest_path),
+    }
+    (output_root / "standalone_sweep_summary.json").write_text(
+        json.dumps(sweep_summary, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    dataset_summary: dict[str, Any] | None = None
+    if dataset_output_dir is not None:
+        dataset_summary = build_dataset(
+            output_dir=dataset_output_dir,
+            case_pattern="*",
+            selected_case_ids=None,
+            source_manifest=manifest_path,
+            max_files_per_case=0,
+            group_column="sample_group",
+            seed=42,
+            ratios=dict(DEFAULT_SPLIT_RATIOS),
+            feature_dialect=feature_dialect,
+            hardware_profile_path=hardware_profile_path,
+            drop_first_profile_batch=drop_first_profile_batch,
+            profile_instability_metric=profile_instability_metric,
+            profile_instability_threshold=profile_instability_threshold,
+            disable_profile_stability_filter=disable_profile_stability_filter,
+        )
+
+    return {
+        "sweep_summary": sweep_summary,
+        "source_manifest": str(manifest_path),
+        "dataset_summary": dataset_summary,
+    }
