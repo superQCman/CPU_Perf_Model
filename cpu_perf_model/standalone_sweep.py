@@ -265,6 +265,88 @@ def _ensure_same_element_count(
         )
 
 
+def _ensure_axis_in_range(
+    axis: int,
+    *,
+    rank: int,
+    op_type: str,
+    field_name: str,
+    allow_endpoint: bool = False,
+) -> None:
+    upper_bound = rank if allow_endpoint else rank - 1
+    if axis < 0 or axis > upper_bound:
+        bound_text = f"[0, {rank}]" if allow_endpoint else f"[0, {rank - 1}]"
+        raise ValueError(
+            f"{op_type} config {field_name} has invalid axis {axis}; expected within {bound_text}"
+        )
+
+
+def _ensure_axes_in_range(
+    axes: tuple[int, ...],
+    *,
+    rank: int,
+    op_type: str,
+    field_name: str,
+    allow_endpoint: bool = False,
+) -> None:
+    if not axes:
+        raise ValueError(f"{op_type} config {field_name} must contain at least one axis")
+    if len(set(axes)) != len(axes):
+        raise ValueError(f"{op_type} config {field_name} contains duplicate axes: {list(axes)}")
+    for axis in axes:
+        _ensure_axis_in_range(
+            axis,
+            rank=rank,
+            op_type=op_type,
+            field_name=field_name,
+            allow_endpoint=allow_endpoint,
+        )
+
+
+def _ensure_permutation_valid(
+    perm: tuple[int, ...],
+    *,
+    rank: int,
+    op_type: str,
+    field_name: str,
+) -> None:
+    if len(perm) != rank:
+        raise ValueError(
+            f"{op_type} config {field_name} must have length {rank}, got {len(perm)}"
+        )
+    if sorted(perm) != list(range(rank)):
+        raise ValueError(
+            f"{op_type} config {field_name} must be a permutation of [0, {rank - 1}], got {list(perm)}"
+        )
+
+
+def _ensure_concat_shapes_compatible(
+    input_shapes: list[tuple[int, ...]],
+    *,
+    axis: int,
+    op_type: str,
+    field_name: str,
+) -> None:
+    if len(input_shapes) < 2:
+        raise ValueError(f"{op_type} config {field_name} requires at least two inputs")
+    rank = len(input_shapes[0])
+    _ensure_axis_in_range(axis, rank=rank, op_type=op_type, field_name=f"{field_name}.axis")
+    for index, shape in enumerate(input_shapes[1:], start=1):
+        if len(shape) != rank:
+            raise ValueError(
+                f"{op_type} config {field_name} input rank mismatch: "
+                f"input0 rank={rank}, input{index} rank={len(shape)}"
+            )
+        for dim_index, (left_dim, right_dim) in enumerate(zip(input_shapes[0], shape)):
+            if dim_index == axis:
+                continue
+            if left_dim != right_dim:
+                raise ValueError(
+                    f"{op_type} config {field_name} has incompatible non-concat dimension at axis {dim_index}: "
+                    f"{left_dim} vs {right_dim}"
+                )
+
+
 def load_standalone_sweep_config(config_path: Path | None) -> tuple[Path, dict[str, Any]]:
     default_path = DEFAULT_STANDALONE_SWEEP_CONFIG_PATH.resolve()
     config = _load_structured_config(default_path)
@@ -466,103 +548,130 @@ def generate_concat_cases(thread_values: list[int], op_config: dict[str, Any]) -
     cases: list[StandaloneOpCase] = []
     configs = _list_of_dicts(op_config, "configs", op_type="Concat")
     input_counts = _int_values(op_config, "input_counts", op_type="Concat")
-    for config, input_count, threads in product(configs, input_counts, thread_values):
-        left_shape = _shape_tuple(config.get("left_shape"), field_name="Concat.configs[].left_shape")
-        right_shape = _shape_tuple(config.get("right_shape"), field_name="Concat.configs[].right_shape")
-        axis = int(config.get("axis"))
-        input_shapes = [left_shape, right_shape]
-        if input_count == 3:
-            input_shapes.append(right_shape)
-        names = tuple(f"x{i}" for i in range(len(input_shapes)))
-        output_dims = list(left_shape)
-        output_dims[axis] = sum(shape[axis] for shape in input_shapes)
-        params = {"b": left_shape[0], "i": left_shape[-1], "axis": axis, "n": input_count, "t": threads}
-        combo = combo_name("Concat", params)
-        cases.append(
-            StandaloneOpCase(
-                source_name=_base_source_name("Concat"),
-                combo_name=combo,
-                op_type="Concat",
-                batch_size=int(left_shape[0]),
-                num_indices_per_lookup=int(left_shape[-1]),
-                num_threads=threads,
-                node_name="/Concat",
-                graph_inputs=tuple(ValueSpec(name, "float32", tuple(shape)) for name, shape in zip(names, input_shapes)),
-                initializers=(),
-                node_inputs=names,
-                output_name="y",
-                output_dtype="float32",
-                output_shape=tuple(output_dims),
-                attrs={"axis": axis},
-                input_feed={
-                    name: input_array(tuple(shape), "float32", seed=len(cases) * 23 + index + 1)
-                    for index, (name, shape) in enumerate(zip(names, input_shapes))
-                },
-            )
-        )
+    for config_index, config in enumerate(configs):
+        for input_count in input_counts:
+            if input_count not in {2, 3}:
+                raise ValueError(
+                    f"Concat config input_counts must contain only 2 or 3, got {input_count}"
+                )
+            for threads in thread_values:
+                left_shape = _shape_tuple(config.get("left_shape"), field_name="Concat.configs[].left_shape")
+                right_shape = _shape_tuple(config.get("right_shape"), field_name="Concat.configs[].right_shape")
+                axis = int(config.get("axis"))
+                input_shapes = [left_shape, right_shape]
+                if input_count == 3:
+                    input_shapes.append(right_shape)
+                _ensure_concat_shapes_compatible(
+                    input_shapes,
+                    axis=axis,
+                    op_type="Concat",
+                    field_name=f"configs[{config_index}]",
+                )
+                names = tuple(f"x{i}" for i in range(len(input_shapes)))
+                output_dims = list(left_shape)
+                output_dims[axis] = sum(shape[axis] for shape in input_shapes)
+                params = {"b": left_shape[0], "i": left_shape[-1], "axis": axis, "n": input_count, "t": threads}
+                combo = combo_name("Concat", params)
+                cases.append(
+                    StandaloneOpCase(
+                        source_name=_base_source_name("Concat"),
+                        combo_name=combo,
+                        op_type="Concat",
+                        batch_size=int(left_shape[0]),
+                        num_indices_per_lookup=int(left_shape[-1]),
+                        num_threads=threads,
+                        node_name="/Concat",
+                        graph_inputs=tuple(ValueSpec(name, "float32", tuple(shape)) for name, shape in zip(names, input_shapes)),
+                        initializers=(),
+                        node_inputs=names,
+                        output_name="y",
+                        output_dtype="float32",
+                        output_shape=tuple(output_dims),
+                        attrs={"axis": axis},
+                        input_feed={
+                            name: input_array(tuple(shape), "float32", seed=len(cases) * 23 + index + 1)
+                            for index, (name, shape) in enumerate(zip(names, input_shapes))
+                        },
+                    )
+                )
     return cases
 
 
 def generate_transpose_cases(thread_values: list[int], op_config: dict[str, Any]) -> list[StandaloneOpCase]:
     cases: list[StandaloneOpCase] = []
     configs = _list_of_dicts(op_config, "configs", op_type="Transpose")
-    for config, threads in product(configs, thread_values):
-        shape = _shape_tuple(config.get("shape"), field_name="Transpose.configs[].shape")
-        perm = tuple(_int_list(config.get("perm"), field_name="Transpose.configs[].perm"))
-        output_shape = tuple(shape[index] for index in perm)
-        params = {"b": shape[0], "i": shape[-1], "p": "".join(str(x) for x in perm), "t": threads}
-        combo = combo_name("Transpose", params)
-        cases.append(
-            StandaloneOpCase(
-                source_name=_base_source_name("Transpose"),
-                combo_name=combo,
+    for config_index, config in enumerate(configs):
+        for threads in thread_values:
+            shape = _shape_tuple(config.get("shape"), field_name="Transpose.configs[].shape")
+            perm = tuple(_int_list(config.get("perm"), field_name="Transpose.configs[].perm"))
+            _ensure_permutation_valid(
+                perm,
+                rank=len(shape),
                 op_type="Transpose",
-                batch_size=int(shape[0]),
-                num_indices_per_lookup=int(shape[-1]),
-                num_threads=threads,
-                node_name="/Transpose",
-                graph_inputs=(ValueSpec("x", "float32", tuple(shape)),),
-                initializers=(),
-                node_inputs=("x",),
-                output_name="y",
-                output_dtype="float32",
-                output_shape=output_shape,
-                attrs={"perm": list(perm)},
-                input_feed={"x": input_array(tuple(shape), "float32", seed=len(cases) * 29 + 1)},
+                field_name=f"configs[{config_index}].perm",
             )
-        )
+            output_shape = tuple(shape[index] for index in perm)
+            params = {"b": shape[0], "i": shape[-1], "p": "".join(str(x) for x in perm), "t": threads}
+            combo = combo_name("Transpose", params)
+            cases.append(
+                StandaloneOpCase(
+                    source_name=_base_source_name("Transpose"),
+                    combo_name=combo,
+                    op_type="Transpose",
+                    batch_size=int(shape[0]),
+                    num_indices_per_lookup=int(shape[-1]),
+                    num_threads=threads,
+                    node_name="/Transpose",
+                    graph_inputs=(ValueSpec("x", "float32", tuple(shape)),),
+                    initializers=(),
+                    node_inputs=("x",),
+                    output_name="y",
+                    output_dtype="float32",
+                    output_shape=output_shape,
+                    attrs={"perm": list(perm)},
+                    input_feed={"x": input_array(tuple(shape), "float32", seed=len(cases) * 29 + 1)},
+                )
+            )
     return cases
 
 
 def generate_flatten_cases(thread_values: list[int], op_config: dict[str, Any]) -> list[StandaloneOpCase]:
     cases: list[StandaloneOpCase] = []
     configs = _list_of_dicts(op_config, "configs", op_type="Flatten")
-    for config, threads in product(configs, thread_values):
-        shape = _shape_tuple(config.get("shape"), field_name="Flatten.configs[].shape")
-        axis = int(config.get("axis"))
-        left = element_count(shape[:axis])
-        right = element_count(shape[axis:])
-        params = {"b": shape[0], "i": shape[-1], "a": axis, "t": threads}
-        combo = combo_name("Flatten", params)
-        cases.append(
-            StandaloneOpCase(
-                source_name=_base_source_name("Flatten"),
-                combo_name=combo,
+    for config_index, config in enumerate(configs):
+        for threads in thread_values:
+            shape = _shape_tuple(config.get("shape"), field_name="Flatten.configs[].shape")
+            axis = int(config.get("axis"))
+            _ensure_axis_in_range(
+                axis,
+                rank=len(shape),
                 op_type="Flatten",
-                batch_size=int(shape[0]),
-                num_indices_per_lookup=int(shape[-1]),
-                num_threads=threads,
-                node_name="/Flatten",
-                graph_inputs=(ValueSpec("x", "float32", tuple(shape)),),
-                initializers=(),
-                node_inputs=("x",),
-                output_name="y",
-                output_dtype="float32",
-                output_shape=(left, right),
-                attrs={"axis": axis},
-                input_feed={"x": input_array(tuple(shape), "float32", seed=len(cases) * 31 + 1)},
+                field_name=f"configs[{config_index}].axis",
+                allow_endpoint=True,
             )
-        )
+            left = element_count(shape[:axis])
+            right = element_count(shape[axis:])
+            params = {"b": shape[0], "i": shape[-1], "a": axis, "t": threads}
+            combo = combo_name("Flatten", params)
+            cases.append(
+                StandaloneOpCase(
+                    source_name=_base_source_name("Flatten"),
+                    combo_name=combo,
+                    op_type="Flatten",
+                    batch_size=int(shape[0]),
+                    num_indices_per_lookup=int(shape[-1]),
+                    num_threads=threads,
+                    node_name="/Flatten",
+                    graph_inputs=(ValueSpec("x", "float32", tuple(shape)),),
+                    initializers=(),
+                    node_inputs=("x",),
+                    output_name="y",
+                    output_dtype="float32",
+                    output_shape=(left, right),
+                    attrs={"axis": axis},
+                    input_feed={"x": input_array(tuple(shape), "float32", seed=len(cases) * 31 + 1)},
+                )
+            )
     return cases
 
 
@@ -606,34 +715,42 @@ def generate_reshape_cases(thread_values: list[int], op_config: dict[str, Any]) 
 def generate_unsqueeze_cases(thread_values: list[int], op_config: dict[str, Any]) -> list[StandaloneOpCase]:
     cases: list[StandaloneOpCase] = []
     configs = _list_of_dicts(op_config, "configs", op_type="Unsqueeze")
-    for config, threads in product(configs, thread_values):
-        input_shape = _shape_tuple(config.get("input_shape"), field_name="Unsqueeze.configs[].input_shape")
-        axes = tuple(_int_list(config.get("axes"), field_name="Unsqueeze.configs[].axes"))
-        output_shape = list(input_shape)
-        for axis in sorted(axes):
-            output_shape.insert(axis, 1)
-        axes_init = np.asarray(axes, dtype=np.int64)
-        params = {"b": input_shape[0], "i": input_shape[-1], "a": "x".join(str(x) for x in axes), "t": threads}
-        combo = combo_name("Unsqueeze", params)
-        cases.append(
-            StandaloneOpCase(
-                source_name=_base_source_name("Unsqueeze"),
-                combo_name=combo,
+    for config_index, config in enumerate(configs):
+        for threads in thread_values:
+            input_shape = _shape_tuple(config.get("input_shape"), field_name="Unsqueeze.configs[].input_shape")
+            axes = tuple(_int_list(config.get("axes"), field_name="Unsqueeze.configs[].axes"))
+            output_rank = len(input_shape) + len(axes)
+            _ensure_axes_in_range(
+                axes,
+                rank=output_rank,
                 op_type="Unsqueeze",
-                batch_size=int(input_shape[0]),
-                num_indices_per_lookup=int(input_shape[-1]),
-                num_threads=threads,
-                node_name="/Unsqueeze",
-                graph_inputs=(ValueSpec("x", "float32", tuple(input_shape)),),
-                initializers=(InitializerSpec("axes", axes_init),),
-                node_inputs=("x", "axes"),
-                output_name="y",
-                output_dtype="float32",
-                output_shape=tuple(output_shape),
-                attrs={},
-                input_feed={"x": input_array(tuple(input_shape), "float32", seed=len(cases) * 41 + 1)},
+                field_name=f"configs[{config_index}].axes",
             )
-        )
+            output_shape = list(input_shape)
+            for axis in sorted(axes):
+                output_shape.insert(axis, 1)
+            axes_init = np.asarray(axes, dtype=np.int64)
+            params = {"b": input_shape[0], "i": input_shape[-1], "a": "x".join(str(x) for x in axes), "t": threads}
+            combo = combo_name("Unsqueeze", params)
+            cases.append(
+                StandaloneOpCase(
+                    source_name=_base_source_name("Unsqueeze"),
+                    combo_name=combo,
+                    op_type="Unsqueeze",
+                    batch_size=int(input_shape[0]),
+                    num_indices_per_lookup=int(input_shape[-1]),
+                    num_threads=threads,
+                    node_name="/Unsqueeze",
+                    graph_inputs=(ValueSpec("x", "float32", tuple(input_shape)),),
+                    initializers=(InitializerSpec("axes", axes_init),),
+                    node_inputs=("x", "axes"),
+                    output_name="y",
+                    output_dtype="float32",
+                    output_shape=tuple(output_shape),
+                    attrs={},
+                    input_feed={"x": input_array(tuple(input_shape), "float32", seed=len(cases) * 41 + 1)},
+                )
+            )
     return cases
 
 
@@ -668,42 +785,53 @@ def generate_shape_cases(thread_values: list[int], op_config: dict[str, Any]) ->
 def generate_reducesum_cases(thread_values: list[int], op_config: dict[str, Any]) -> list[StandaloneOpCase]:
     cases: list[StandaloneOpCase] = []
     configs = _list_of_dicts(op_config, "configs", op_type="ReduceSum")
-    for config, threads in product(configs, thread_values):
-        input_shape = _shape_tuple(config.get("input_shape"), field_name="ReduceSum.configs[].input_shape")
-        axes = tuple(_int_list(config.get("axes"), field_name="ReduceSum.configs[].axes"))
-        keepdims = int(config.get("keepdims"))
-        axes_set = set(axes)
-        output_shape = []
-        for index, dim in enumerate(input_shape):
-            if index in axes_set:
-                if keepdims:
-                    output_shape.append(1)
-            else:
-                output_shape.append(dim)
-        if not output_shape:
-            output_shape = [1]
-        axes_init = np.asarray(axes, dtype=np.int64)
-        params = {"b": input_shape[0], "i": input_shape[-1], "a": "x".join(str(x) for x in axes), "k": keepdims, "t": threads}
-        combo = combo_name("ReduceSum", params)
-        cases.append(
-            StandaloneOpCase(
-                source_name=_base_source_name("ReduceSum"),
-                combo_name=combo,
+    for config_index, config in enumerate(configs):
+        for threads in thread_values:
+            input_shape = _shape_tuple(config.get("input_shape"), field_name="ReduceSum.configs[].input_shape")
+            axes = tuple(_int_list(config.get("axes"), field_name="ReduceSum.configs[].axes"))
+            keepdims = int(config.get("keepdims"))
+            _ensure_axes_in_range(
+                axes,
+                rank=len(input_shape),
                 op_type="ReduceSum",
-                batch_size=int(input_shape[0]),
-                num_indices_per_lookup=int(input_shape[-1]),
-                num_threads=threads,
-                node_name="/ReduceSum",
-                graph_inputs=(ValueSpec("x", "float32", tuple(input_shape)),),
-                initializers=(InitializerSpec("axes", axes_init),),
-                node_inputs=("x", "axes"),
-                output_name="y",
-                output_dtype="float32",
-                output_shape=tuple(output_shape),
-                attrs={"keepdims": int(keepdims)},
-                input_feed={"x": input_array(tuple(input_shape), "float32", seed=len(cases) * 47 + 1)},
+                field_name=f"configs[{config_index}].axes",
             )
-        )
+            if keepdims not in {0, 1}:
+                raise ValueError(
+                    f"ReduceSum config configs[{config_index}].keepdims must be 0 or 1, got {keepdims}"
+                )
+            axes_set = set(axes)
+            output_shape = []
+            for index, dim in enumerate(input_shape):
+                if index in axes_set:
+                    if keepdims:
+                        output_shape.append(1)
+                else:
+                    output_shape.append(dim)
+            if not output_shape:
+                output_shape = [1]
+            axes_init = np.asarray(axes, dtype=np.int64)
+            params = {"b": input_shape[0], "i": input_shape[-1], "a": "x".join(str(x) for x in axes), "k": keepdims, "t": threads}
+            combo = combo_name("ReduceSum", params)
+            cases.append(
+                StandaloneOpCase(
+                    source_name=_base_source_name("ReduceSum"),
+                    combo_name=combo,
+                    op_type="ReduceSum",
+                    batch_size=int(input_shape[0]),
+                    num_indices_per_lookup=int(input_shape[-1]),
+                    num_threads=threads,
+                    node_name="/ReduceSum",
+                    graph_inputs=(ValueSpec("x", "float32", tuple(input_shape)),),
+                    initializers=(InitializerSpec("axes", axes_init),),
+                    node_inputs=("x", "axes"),
+                    output_name="y",
+                    output_dtype="float32",
+                    output_shape=tuple(output_shape),
+                    attrs={"keepdims": int(keepdims)},
+                    input_feed={"x": input_array(tuple(input_shape), "float32", seed=len(cases) * 47 + 1)},
+                )
+            )
     return cases
 
 

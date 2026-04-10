@@ -461,3 +461,40 @@ Validation run:
 
 Open risks:
 - This patch closes the immediate `Reshape` failure path, but it does not yet add the same kind of explicit structural validation for every other op family; future preset expansions should still be checked carefully when introducing new axes, permutation, or concat-shape combinations.
+
+### 2026-04-10 - Add upfront structural validation for Concat, Transpose, Flatten, Unsqueeze, and ReduceSum
+
+Request summary:
+- Extend the standalone preset validation beyond `Reshape`.
+- Catch malformed structural op configs early so sweep generation fails during case construction rather than later inside ORT execution.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/standalone_sweep.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+
+Behavior changes:
+- Added shared structural validators in `cpu_perf_model.standalone_sweep` for:
+  - axis range checks
+  - axis-list range and duplicate checks
+  - permutation validity checks
+  - concat input-shape compatibility checks
+- Wired those validators into:
+  - `generate_concat_cases(...)`
+  - `generate_transpose_cases(...)`
+  - `generate_flatten_cases(...)`
+  - `generate_unsqueeze_cases(...)`
+  - `generate_reducesum_cases(...)`
+- Invalid configs for these op families now raise direct, descriptive `ValueError`s during case generation instead of surfacing later as less actionable ORT runtime failures.
+
+Validation run:
+- `python3 -m py_compile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/standalone_sweep.py /data/qc/dlrm/ORT/CPU_Perf_Model/cli.py`
+- `git -C /data/qc/dlrm/ORT/CPU_Perf_Model diff --check`
+- Valid-structure smoke test:
+  - `conda run -n ort python /data/qc/dlrm/ORT/CPU_Perf_Model/cli.py standalone --output-root /tmp/cpu_perf_model_struct_valid --ops Concat Transpose Unsqueeze ReduceSum --sweep-config /data/qc/dlrm/ORT/CPU_Perf_Model/configs/standalone_op_sweep.generalization_strong.yaml --thread-values 1 --max-combos-per-op 2 --warmup-runs 1 --num-batches 3 --dataset-output-dir /tmp/cpu_perf_model_struct_dataset`
+- Invalid-structure fast-fail test:
+  - `conda run -n ort python /data/qc/dlrm/ORT/CPU_Perf_Model/cli.py standalone --output-root /tmp/cpu_perf_model_struct_invalid --ops Transpose --sweep-config /tmp/invalid_transpose.yaml --thread-values 1 --max-combos-per-op 1 --warmup-runs 1 --num-batches 3`
+  - Observed expected error:
+    `ValueError: Transpose config configs[0].perm must be a permutation of [0, 3], got [0, 2, 2, 1]`
+
+Open risks:
+- This closes the main structural-op validation gap, but element-type realism and workload-pattern realism are still separate concerns; a config can now be structurally valid while still being weak from a generalization-design perspective.
