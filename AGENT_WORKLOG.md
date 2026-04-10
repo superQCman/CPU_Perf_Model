@@ -1070,3 +1070,35 @@ Validation run:
 Outcome:
 - The onboarding-parameter table is now directly readable from the repo without opening the Python source.
 - The search-space metadata is now internally consistent, so the statement “search starts from a bounded bootstrap center” is true for every parameter in the current onboarding set.
+
+## 2026-04-10 - Rewrite onboarding and zero-shot explanations into cleaner Chinese phrasing
+
+Request summary:
+- Replace the most mixed Chinese/English narrative around family onboarding and zero-shot deployment with simpler Chinese wording that is easier to reuse in reports.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/FAMILY_PRIOR_ONBOARDING_VALIDATION.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/ANALYTICAL_V2_IMPLEMENTATION_AND_ZERO_SHOT_VALIDATION.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+
+Behavior changes:
+- Rewrote the onboarding-validation flow into plain Chinese:
+  - treat the target hardware class as a new hardware type
+  - start from a generic default prior
+  - use a small structured training subset for one-time offline calibration
+  - freeze the resulting prior
+  - then predict the test split with the frozen prior
+- Replaced several mixed English phrases in the zero-shot design note with clearer Chinese descriptions such as:
+  - `零样本预测`
+  - `少量样本校准`
+  - `零样本预测仍然需要什么`
+- Converted the onboarding parameter table headers into Chinese so the document can be read directly without switching mental context between English labels and Chinese explanations.
+
+Validation run:
+- `git -C /data/qc/dlrm/ORT/CPU_Perf_Model diff --check`
+
+Outcome:
+- The two main explanatory documents now use a more consistent Chinese narrative for:
+  - zero-shot deployment
+  - one-time offline family onboarding
+  - the distinction between the two

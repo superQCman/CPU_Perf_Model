@@ -4,22 +4,22 @@
 
 `cross_hw_v2` 是 `CPU_Perf_Model` 现有 analytical 主链之外的一条并行实验路径。它的设计目标不是“把每台新机器重新拟合一遍”，而是把跨硬件适配拆成两档：
 
-- `zero-shot`
+- 零样本预测
   - 不读取目标机器上的性能样本
   - 不运行目标机器上的真机微基准作为前置条件
   - 只依赖硬件规格/profile 和家族级 prior
-- `few-shot`
+- 少量样本校准
   - 如果用户愿意提供极少量目标机样本，只允许校准少数全局比例项
 
-本文档只整理 `Analytical model v2` 的实现流程、zero-shot 逻辑、验证结果和边界。
+本文档只整理 `Analytical model v2` 的实现流程、零样本预测逻辑、验证结果和边界。
 
-如果需要看“family prior 不再直接手填固定点，而是由 `range + bounded search onboarding` 构造”的验证，请看：
+如果需要看“某类硬件的先验参数不再直接手写固定值，而是先给出合理范围，再用少量样本离线确定”的验证，请看：
 
 - `FAMILY_PRIOR_ONBOARDING_VALIDATION.md`
 
 ## 2. Zero-Shot 的严格定义
 
-在本仓库里，`zero-shot` 不是一句泛泛的口号，而是一个明确的执行合同：
+在本仓库里，零样本预测不是一句泛泛的口号，而是一个明确的执行合同：
 
 - 输入允许：
   - 目标机器的 `hardware_profile`
@@ -34,7 +34,7 @@
   - 只能走 `spec_only`
   - 不能走 `spec_plus_measurement`
 
-这意味着 zero-shot 的含义是：
+这意味着，零样本预测的含义是：
 
 `部署到目标机器时，不需要再对目标机器做进一步拟合。`
 
@@ -70,13 +70,13 @@
    - `family_prior`
      - 家族共享隐变量
    - `calibration`
-     - zero-shot 下固定为全 `1.0`
+     - 在零样本预测下固定为全 `1.0`
 
 最终形式是：
 
 `H_sig = G(z_spec, z_family) ⊙ beta_calib`
 
-在 zero-shot 下：
+在零样本预测下：
 
 `beta_calib = 1`
 
@@ -90,7 +90,7 @@ service curve 的优先级是：
 
 `measured_override > family_prior > spec_exact`
 
-但 zero-shot 下明确要求：
+但在零样本预测下明确要求：
 
 - `measured_override` 为空
 - 所以实际只使用 `spec_exact + family_prior`
@@ -149,7 +149,7 @@ service curve 的优先级是：
 - `Meta`
   - runtime/control floor
 
-zero-shot 的关键点是：
+零样本预测的关键点是：
 
 - predictor 只吃 `row features + hardware signature`
 - 不读取目标机 label
@@ -163,13 +163,13 @@ zero-shot 的关键点是：
 - `cross_hw_v2/scripts/run_zero_shot_eval.py`
 - `cross_hw_v2/models/evaluator.py`
 
-`run_zero_shot_eval.py` 现在已经被收紧为严格 zero-shot：
+`run_zero_shot_eval.py` 现在已经被收紧为严格的零样本预测入口：
 
 - 不再接受 `spec_plus_measurement`
 - 内部固定 `measured_override_path=None`
 - 输出的 `signature_source` 固定为 `spec_only`
 
-这是本轮修复的一个逻辑漏洞。此前脚本名叫 `run_zero_shot_eval.py`，却允许 measured override，这会模糊 zero-shot 定义。现在这个漏洞已经修正。
+这是本轮修复的一个逻辑漏洞。此前脚本名叫 `run_zero_shot_eval.py`，却允许 measured override，这会模糊“零样本预测”的定义。现在这个漏洞已经修正。
 
 ## 4. Why Zero-Shot Does Not Need Further Fitting On The Target Machine
 
@@ -182,7 +182,7 @@ zero-shot 的关键点是：
 - 目标机器 `hardware_profile`
 - 输入 row 的 operator features
 
-zero-shot 预测完全由以下确定性链路给出：
+零样本预测完全由以下确定性链路给出：
 
 `hardware_profile -> signature -> service curves -> operator formula -> pred_us`
 
@@ -216,13 +216,13 @@ few-shot 的校准逻辑在：
 - `beta_ctrl = 1.0`
 - `beta_tile = 1.0`
 
-zero-shot 下不会改动这些值。
+在零样本预测下不会改动这些值。
 
-### 4.4 What zero-shot still needs
+### 4.4 零样本预测仍然需要什么
 
 不需要拟合，不等于不需要硬件信息。
 
-zero-shot 仍然需要：
+零样本预测仍然需要：
 
 - 正确的硬件 profile
 - 能识别出合理的 family key

@@ -2,7 +2,7 @@
 
 ## 1. Why This Validation Exists
 
-当前 `cross_hw_v2` 的 strict zero-shot 路线已经可以做到：
+当前 `cross_hw_v2` 的严格零样本预测路线已经可以做到：
 
 - 部署时不读取目标机 label
 - 不做目标机校准
@@ -11,33 +11,33 @@
 但如果 `family_prior` 只是手写常数表，别人很自然会质疑：
 
 - 这些值是不是拍脑袋写的
-- 换一个新 hardware family 时还能不能迁移
+- 换一种新的硬件类型时还能不能迁移
 
 这一轮验证回答的是另一个问题：
 
-`如果把 family prior 改成“理论/经验给范围 + bounded search onboarding”，还能不能保住现在的精度？`
+`如果不再直接手写某类硬件的先验参数，而是先给出一组合理范围，再用少量样本离线确定具体取值，还能不能保住现在的精度？`
 
-答案是：可以，至少在当前 Kunpeng-920 family 的 held-out 部署验证上，精度基本保住了。
+答案是：可以。至少在当前 Kunpeng-920 这一类硬件的保留测试数据上，精度基本保住了。
 
 ## 2. What Is Being Validated
 
-这里验证的不是 strict cold-start zero-shot，而是：
+这里验证的不是“完全不做任何离线定标的纯零样本预测”，而是下面这条流程：
 
-1. 把目标 family 当作“新 family”
-2. 先不用现有 `FAMILY_PRIOR_TABLE` 里的 family-specific entry
-3. 只用 `DEFAULT_PRIOR` 作为 generic bootstrap
-4. 从 train split 里抽一个很小的结构化 onboarding 集
-5. 在有物理/经验边界的参数范围内做一次 bounded search
-6. 冻结搜索得到的 family prior
-7. 用冻结 prior 在 test split 上部署预测
+1. 先把目标硬件类型当作一种从未见过的新硬件。
+2. 不使用 `FAMILY_PRIOR_TABLE` 里已经写好的那组专用先验参数。
+3. 只用 `DEFAULT_PRIOR` 这一套通用默认值当起点。
+4. 从训练集里挑出一小批、但尽量覆盖不同算子类型的结构化样本，作为摸底样本。
+5. 在事先规定好的合理范围内，搜索出一组更适合这类硬件的先验参数。
+6. 找到以后，把这组参数固定下来，作为这类硬件的专用先验。
+7. 再用这组固定好的先验参数去预测测试集，检查效果。
 
 也就是说，这里验证的是：
 
-`new-family onboarding -> freeze prior -> zero-shot deployment on held-out rows`
+`新硬件接入时先做一次离线定标，定标完成后再用固定参数直接预测。`
 
 而不是：
 
-`完全没有任何 onboarding 的 cold-start strict zero-shot`
+`完全不做任何离线定标，只靠通用默认值直接预测。`
 
 ## 3. Search Space Source
 
@@ -49,7 +49,7 @@
 
 - `onboarding_search_space(num_cores)`
 
-当前第一版只搜索实际主导 `operators_v2.py` 误差的那部分 family-level proxy 参数，例如：
+当前第一版只搜索实际主导 `operators_v2.py` 误差的那部分家族级代理参数，例如：
 
 - `rho_copy_inf`
 - `tau_dispatch`
@@ -72,52 +72,52 @@
 每个参数都带：
 
 - `center`
-  - 取自 generic bootstrap prior
+  - 取自通用默认起点；如果默认起点超出可行区间，就先裁到边界
 - `lower / upper`
   - 有界搜索范围
 - `transform`
-  - `linear` 或 `log`
+  - 线性搜索或对数搜索
 - `rationale`
   - 为什么这个量应落在这个范围
 
-这不是完整的 learned meta-model，但已经不是“手填一个固定点然后不解释”。
+这不是完整的自动学习模型，但已经不是“手填一个固定点然后不解释”。
 
 ### 3.1 Current Parameter Range Table
 
-下表对应当前 `onboarding_search_space()` 的可搜索参数。`center` 默认取 generic bootstrap prior；如果 bootstrap 值落在可行区间外，则先投影到最近边界。`range` 是 bounded search 的允许区间；`transform` 说明搜索是在 `linear` 还是 `log` 空间里做。
+下表对应当前 `onboarding_search_space()` 的可搜索参数。`center` 默认取通用默认起点；如果默认起点落在可行区间外，则先投影到最近边界。`range` 是允许搜索的区间；`transform` 说明搜索是在“线性空间”还是“对数空间”里做。
 
-| Parameter | Meaning | Center | Range | Transform | Main Families |
+| 参数名 | 含义 | 起始点 | 搜索范围 | 搜索方式 | 主要影响的算子类型 |
 | --- | --- | ---: | --- | --- | --- |
-| `rho_copy_inf` | copy-like 持续带宽分数 | `0.18` | `0.08 ~ 0.22` | `linear` | `Concat`, `Transpose`, `ReduceSum` |
-| `tau_dispatch` | 小 copy/control launch 开销，单位 `us` | `20.0` | `2.0 ~ 24.0` | `linear` | `Concat` |
-| `reduce_threads_sat` | reduction memory 扩展的线程饱和点 | `4.0` | `1.5 ~ min(num_cores, 8)` | `linear` | `ReduceSum` |
-| `reduce_mem_gain` | reduction memory proxy 的温和乘法修正 | `1.0` | `0.9 ~ 1.3` | `linear` | `ReduceSum` |
-| `relu_threads_sat` | `Relu` memory 扩展的线程饱和点 | `8.0` | `2.0 ~ min(num_cores, 12)` | `linear` | `Relu` |
-| `relu_bw_gain` | `Relu` memory inflation 系数 | `1.0` | `0.8 ~ 1.8` | `linear` | `Relu` |
+| `rho_copy_inf` | 复制类算子的持续带宽分数 | `0.18` | `0.08 ~ 0.22` | `linear` | `Concat`, `Transpose`, `ReduceSum` |
+| `tau_dispatch` | 小复制或控制路径的启动开销，单位 `us` | `20.0` | `2.0 ~ 24.0` | `linear` | `Concat` |
+| `reduce_threads_sat` | `ReduceSum` 内存扩展的线程饱和点 | `4.0` | `1.5 ~ min(num_cores, 8)` | `linear` | `ReduceSum` |
+| `reduce_mem_gain` | `ReduceSum` 内存代理项的温和乘法修正 | `1.0` | `0.9 ~ 1.3` | `linear` | `ReduceSum` |
+| `relu_threads_sat` | `Relu` 内存扩展的线程饱和点 | `8.0` | `2.0 ~ min(num_cores, 12)` | `linear` | `Relu` |
+| `relu_bw_gain` | `Relu` 内存放大系数 | `1.0` | `0.8 ~ 1.8` | `linear` | `Relu` |
 | `rho_relu_inf` | `Relu` 有效带宽分数 | `0.02` | `0.02 ~ 0.30` | `linear` | `Relu` |
 | `tau_relu_start` | `Relu` 小张量 startup 开销，单位 `us` | `0.0` | `0.0 ~ 4.0` | `linear` | `Relu` |
-| `rho_sigmoid_inf` | `Sigmoid` memory-side 带宽分数 | `0.04` | `0.005 ~ 0.08` | `log` | `Sigmoid` |
-| `rho_sigmoid_compute` | `Sigmoid` compute proxy 效率 | `1e-4` | `5e-5 ~ 8e-3` | `log` | `Sigmoid` |
+| `rho_sigmoid_inf` | `Sigmoid` 内存侧带宽分数 | `0.04` | `0.005 ~ 0.08` | `log` | `Sigmoid` |
+| `rho_sigmoid_compute` | `Sigmoid` 计算代理项效率 | `1e-4` | `5e-5 ~ 8e-3` | `log` | `Sigmoid` |
 | `sigmoid_total_scale` | `Sigmoid` 总时长温和修正 | `1.0` | `0.5 ~ 1.2` | `linear` | `Sigmoid` |
 | `concat_total_scale` | `Concat` 总时长温和修正 | `1.0` | `0.8 ~ 1.4` | `linear` | `Concat` |
-| `meta_base_scale` | `Meta` 基础 floor 缩放 | `1.0` | `0.6 ~ 1.2` | `linear` | `Meta` |
-| `meta_thread_ratio_gain` | `Meta` 随 active-thread-ratio 膨胀的 gain | `0.0` | `0.0 ~ 3.0` | `linear` | `Meta` |
-| `m_stride` | `Transpose` stride proxy 缩放项 | `0.5` | `0.02 ~ 0.5` | `linear` | `Transpose` |
+| `meta_base_scale` | `Meta` 基础下界的缩放系数 | `1.0` | `0.6 ~ 1.2` | `linear` | `Meta` |
+| `meta_thread_ratio_gain` | `Meta` 随活跃线程比例增加的放大系数 | `0.0` | `0.0 ~ 3.0` | `linear` | `Meta` |
+| `m_stride` | `Transpose` 跨步访问代理项的缩放系数 | `0.5` | `0.02 ~ 0.5` | `linear` | `Transpose` |
 | `M50` | `Gemm` 在 `M` 维上的饱和拐点 | `32.0` | `32.0 ~ 192.0` | `linear` | `Gemm` |
 | `N50` | `Gemm` 在 `N` 维上的饱和拐点 | `0.0` | `0.0 ~ 32.0` | `linear` | `Gemm` |
 | `K50` | `Gemm` 在 `K` 维上的饱和拐点 | `64.0` | `16.0 ~ 96.0` | `linear` | `Gemm` |
-| `rho_tiny_inf` | `MatMul`/tiny GEMM 的持续利用率 proxy | `0.30` | `0.12 ~ 0.35` | `linear` | `MatMul` |
+| `rho_tiny_inf` | `MatMul` 或小矩阵乘的持续利用率代理量 | `0.30` | `0.12 ~ 0.35` | `linear` | `MatMul` |
 
 这些区间的设计原则是：
 
 - `rho_*` / `*_scale` / `*_gain`
-  - 只允许做有物理意义的温和比例修正，不允许把公式推到完全不同的 regime
+  - 只允许做有物理意义的温和比例修正，不允许把公式推到完全不同的工作区间
 - `threads_sat`
   - 上界受核数约束，但仍刻意限制在“中等线程数即可饱和”的合理区间
 - `tau_*`
-  - 保持在低微秒到低双位数微秒量级，避免把 predictor 退化成纯常数模型
+  - 保持在低微秒到低双位数微秒量级，避免把预测公式退化成纯常数模型
 - `M50/N50/K50`
-  - 只允许在 tile-like knee 的尺度上调整，不允许扩大到任意矩阵维度
+  - 只允许在类似 tile 拐点的尺度上调整，不允许扩大到任意矩阵维度
 - `log` 搜索
   - 只用于本身跨度大、且数值始终为正的小量，例如 `rho_sigmoid_inf`、`rho_sigmoid_compute`
 
