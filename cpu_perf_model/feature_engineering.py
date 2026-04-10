@@ -622,13 +622,55 @@ def _normalize_profile_value(value: Any) -> Any:
     return text
 
 
-def load_hardware_features(profile_path: Path | None = None) -> dict[str, float]:
+def _sanitize_identity_token(value: Any, default: str = "unknown") -> str:
+    text = str(value).strip().lower()
+    if not text:
+        return default
+    text = re.sub(r"[^a-z0-9]+", "_", text)
+    text = re.sub(r"_+", "_", text).strip("_")
+    return text or default
+
+
+def load_hardware_profile(profile_path: Path | None = None) -> dict[str, Any]:
     resolved_path = profile_path or HARDWARE_PROFILE_PATH
     if not resolved_path.exists():
         raise FileNotFoundError(f"Hardware profile was not found: {resolved_path}")
     with resolved_path.open("r", encoding="utf-8") as handle:
-        profile = yaml.safe_load(handle) or {}
+        return yaml.safe_load(handle) or {}
 
+
+def infer_hardware_identity(profile: dict[str, Any] | None) -> dict[str, str]:
+    payload = profile or {}
+    core = payload.get("core", {}) or {}
+    instruction = payload.get("instruction", {}) or {}
+    profile_name = str(payload.get("profile_name", "")).strip() or "unknown_profile"
+    vendor = str(core.get("vendor", "")).strip() or "unknown_vendor"
+    model_name = str(core.get("model_name", "")).strip() or "unknown_model"
+    isa_family = str(instruction.get("isa_family", "")).strip() or str(core.get("architecture", "")).strip() or "unknown_isa"
+    simd_name = str(instruction.get("simd_name", "")).strip() or "unknown_simd"
+    backend_family = str(payload.get("backend_family", "")).strip() or "ort_cpu"
+    hardware_family = "_".join(
+        [
+            _sanitize_identity_token(vendor, "unknown_vendor"),
+            _sanitize_identity_token(model_name, "unknown_model"),
+            _sanitize_identity_token(isa_family, "unknown_isa"),
+            _sanitize_identity_token(simd_name, "unknown_simd"),
+        ]
+    )
+    return {
+        "hardware_id": _sanitize_identity_token(profile_name, "unknown_hw"),
+        "hardware_family": hardware_family,
+        "hardware_profile_name": profile_name,
+        "backend_family": _sanitize_identity_token(backend_family, "ort_cpu"),
+    }
+
+
+def load_hardware_identity(profile_path: Path | None = None) -> dict[str, str]:
+    return infer_hardware_identity(load_hardware_profile(profile_path))
+
+
+def load_hardware_features(profile_path: Path | None = None) -> dict[str, float]:
+    profile = load_hardware_profile(profile_path)
     flat = _flatten_dict(profile)
     out: dict[str, float] = {}
     for key, value in flat.items():

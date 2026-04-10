@@ -31,6 +31,7 @@ from .feature_engineering import (
     add_engineered_features,
     build_stage2_candidate_feature_frame,
     extract_node_scope,
+    load_hardware_identity,
     load_op_shapes_for_combo,
     merge_op_shapes_into_feature_rows,
     normalize_node_name,
@@ -80,6 +81,17 @@ RAW_COLUMNS = {
     "output_size",
     "activation_size",
     "parameter_size",
+    "hardware_id",
+    "hardware_family",
+    "hardware_profile_name",
+    "backend_family",
+    "op_attrs_json",
+    "attr_axis",
+    "attr_perm_json",
+    "attr_axes_json",
+    "attr_keepdims",
+    "gather_unique_idx_count",
+    "gather_working_set_eff_bytes",
 }
 
 DEFAULT_FEATURE_GLOB = "bs*_nip*.csv"
@@ -607,6 +619,20 @@ def build_rows_for_feature_csv(
     df["sample_group"] = combo
     df["feature_dialect_observed"] = feature_dialect_observed
     df["has_cpu_profile"] = pd.to_numeric(df.get("has_cpu_profile", 0), errors="coerce").fillna(0).astype(int)
+    hardware_identity = load_hardware_identity(hardware_profile_path)
+    for column, default_value in hardware_identity.items():
+        df[column] = df.get(column, pd.Series(default_value, index=df.index)).fillna(default_value).astype(str)
+    df["op_attrs_json"] = df.get("op_attrs_json", pd.Series("", index=df.index)).fillna("").astype(str)
+    df["attr_perm_json"] = df.get("attr_perm_json", pd.Series("", index=df.index)).fillna("").astype(str)
+    df["attr_axes_json"] = df.get("attr_axes_json", pd.Series("", index=df.index)).fillna("").astype(str)
+    for numeric_column in [
+        "attr_axis",
+        "attr_keepdims",
+        "gather_unique_idx_count",
+        "gather_working_set_eff_bytes",
+    ]:
+        if numeric_column not in df.columns:
+            df[numeric_column] = np.nan
 
     op_shapes_df = load_op_shapes_for_combo(op_shapes_path_for_combo(case_meta, combo))
     df = merge_op_shapes_into_feature_rows(df, op_shapes_df)

@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 
 from .dataset_builder import DEFAULT_SPLIT_RATIOS, build_dataset
+from .feature_engineering import load_hardware_identity
 from .paths import PROJECT_ROOT
 
 
@@ -747,7 +748,7 @@ def generate_unsqueeze_cases(thread_values: list[int], op_config: dict[str, Any]
                     output_name="y",
                     output_dtype="float32",
                     output_shape=tuple(output_shape),
-                    attrs={},
+                    attrs={"axes": list(axes)},
                     input_feed={"x": input_array(tuple(input_shape), "float32", seed=len(cases) * 41 + 1)},
                 )
             )
@@ -828,7 +829,7 @@ def generate_reducesum_cases(thread_values: list[int], op_config: dict[str, Any]
                     output_name="y",
                     output_dtype="float32",
                     output_shape=tuple(output_shape),
-                    attrs={"keepdims": int(keepdims)},
+                    attrs={"axes": list(axes), "keepdims": int(keepdims)},
                     input_feed={"x": input_array(tuple(input_shape), "float32", seed=len(cases) * 47 + 1)},
                 )
             )
@@ -925,12 +926,17 @@ def save_model(case: StandaloneOpCase, model_path: Path) -> None:
     outputs = [
         helper.make_tensor_value_info(case.output_name, DTYPE_TO_TENSOR_PROTO[case.output_dtype], list(case.output_shape))
     ]
+    node_attrs = dict(case.attrs)
+    # Keep structural attrs in feature metadata even when the selected ONNX
+    # opset expects them as auxiliary tensor inputs rather than node attributes.
+    if case.op_type in {"Unsqueeze", "ReduceSum"}:
+        node_attrs.pop("axes", None)
     node = helper.make_node(
         case.op_type,
         list(case.node_inputs),
         [case.output_name],
         name=case.node_name,
-        **case.attrs,
+        **node_attrs,
     )
     initializers = [numpy_helper.from_array(spec.array, name=spec.name) for spec in case.initializers]
     graph = helper.make_graph([node], case.combo_name, inputs, outputs, initializer=initializers)
@@ -1062,7 +1068,28 @@ def build_single_concurrency_rows(timeline_rows: list[dict[str, Any]], case: Sta
     return rows
 
 
-def build_feature_row(case: StandaloneOpCase, records: list[dict[str, Any]]) -> dict[str, Any]:
+def _gather_unique_idx_count(case: StandaloneOpCase) -> float:
+    indices = case.input_feed.get("indices")
+    if indices is None:
+        return 0.0
+    return float(np.unique(indices).size)
+
+
+def _gather_working_set_eff_bytes(case: StandaloneOpCase) -> float:
+    if case.op_type != "Gather" or not case.graph_inputs:
+        return 0.0
+    table_spec = case.graph_inputs[0]
+    if len(table_spec.shape) < 2:
+        return 0.0
+    row_bytes = float(element_count(table_spec.shape[1:]) * dtype_size(table_spec.dtype))
+    return _gather_unique_idx_count(case) * row_bytes
+
+
+def build_feature_row(
+    case: StandaloneOpCase,
+    records: list[dict[str, Any]],
+    hardware_identity: dict[str, str],
+) -> dict[str, Any]:
     _, arch_mlp_bot, arch_mlp_top = _placeholder_arch_metadata()
     first = records[0] if records else {}
     output_size = float(first.get("output_size", 0.0) or 0.0)
@@ -1094,6 +1121,17 @@ def build_feature_row(case: StandaloneOpCase, records: list[dict[str, Any]]) -> 
         "output_size": output_size,
         "activation_size": activation_size,
         "parameter_size": parameter_size,
+        "hardware_id": str(hardware_identity.get("hardware_id", "unknown_hw")),
+        "hardware_family": str(hardware_identity.get("hardware_family", "unknown_family")),
+        "hardware_profile_name": str(hardware_identity.get("hardware_profile_name", "unknown_profile")),
+        "backend_family": str(hardware_identity.get("backend_family", "ort_cpu")),
+        "op_attrs_json": json.dumps(case.attrs, sort_keys=True),
+        "attr_axis": case.attrs.get("axis"),
+        "attr_perm_json": json.dumps(case.attrs.get("perm", [])) if "perm" in case.attrs else "",
+        "attr_axes_json": json.dumps(case.attrs.get("axes", [])) if "axes" in case.attrs else "",
+        "attr_keepdims": case.attrs.get("keepdims"),
+        "gather_unique_idx_count": _gather_unique_idx_count(case) if case.op_type == "Gather" else np.nan,
+        "gather_working_set_eff_bytes": _gather_working_set_eff_bytes(case) if case.op_type == "Gather" else np.nan,
     }
 
 
@@ -1138,7 +1176,13 @@ def profile_case(case: StandaloneOpCase, model_path: Path, profile_dir: Path, wa
     return target_path
 
 
-def materialize_case(case: StandaloneOpCase, source_root: Path, warmup_runs: int, num_batches: int) -> dict[str, Any]:
+def materialize_case(
+    case: StandaloneOpCase,
+    source_root: Path,
+    warmup_runs: int,
+    num_batches: int,
+    hardware_identity: dict[str, str],
+) -> dict[str, Any]:
     model_path = source_root / "models" / f"{case.combo_name}.onnx"
     feature_csv = source_root / "features" / f"{case.combo_name}.csv"
     op_shapes_csv = source_root / "op_shapes" / f"{case.combo_name}.csv"
@@ -1158,7 +1202,7 @@ def materialize_case(case: StandaloneOpCase, source_root: Path, warmup_runs: int
     write_csv(concurrency_rows, profile_dir / "branch_parallel_concurrency_segments.csv")
     write_csv(concurrency_rows, profile_dir / "branch_parallel_op_concurrency_segments.csv")
     write_csv(records, profile_dir / "cpu_node_events.csv")
-    write_csv([build_feature_row(case, records)], feature_csv)
+    write_csv([build_feature_row(case, records, hardware_identity)], feature_csv)
 
     ensure_dir(log_dir)
     (log_dir / "run_ort.log").write_text(
@@ -1250,13 +1294,20 @@ def run_standalone_sweep(
 
     source_roots: dict[str, Path] = {}
     materialized: dict[str, list[dict[str, Any]]] = {}
+    hardware_identity = load_hardware_identity(hardware_profile_path)
     for source_name, cases in cases_by_source.items():
         source_root = ensure_dir(output_root / source_name)
         source_roots[source_name] = source_root
         materialized[source_name] = []
         for case in cases:
             materialized[source_name].append(
-                materialize_case(case, source_root, warmup_runs=warmup_runs, num_batches=num_batches)
+                materialize_case(
+                    case,
+                    source_root,
+                    warmup_runs=warmup_runs,
+                    num_batches=num_batches,
+                    hardware_identity=hardware_identity,
+                )
             )
 
     manifest_path = write_source_manifest(output_root, source_roots)

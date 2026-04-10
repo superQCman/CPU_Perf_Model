@@ -236,6 +236,30 @@ manifest 可以是 JSON array，也可以是：
 
 也就是说，独立算子 sweep 结束后，先把 profile 聚合成一张“一行一个 op”的 feature CSV，再交给 `CPU_Perf_Model` 的 dataset builder。
 
+如果希望后续直接进入 `cross_hw_v2` 的 zero-shot / few-shot / uncertainty 评估，建议在 feature CSV 或其 sidecar 汇总结果中额外稳定提供这些字段：
+
+- hardware identity:
+  - `hardware_id`
+  - `hardware_family`
+  - `hardware_profile_name`
+  - `backend_family`
+- op attrs:
+  - `op_attrs_json`
+  - `attr_axis`
+  - `attr_perm_json`
+  - `attr_axes_json`
+  - `attr_keepdims`
+- Gather 专属统计:
+  - `gather_unique_idx_count`
+  - `gather_working_set_eff_bytes`
+
+这些字段的设计原则是：
+
+- `hardware_*` 用于跨硬件分组、leave-one-hardware-out 协议和 zero-shot/few-shot 标识，不参与旧 analytical 主链的稳定输入契约。
+- `op_attrs_json` 保留完整 attrs 原文，便于后续兼容新算子或补充规则。
+- `attr_*` 是常用结构属性的拆列版本，方便 `Transpose`、`Concat`、`ReduceSum` 等算子直接读取。
+- `gather_*` 优先写真实统计；若老数据没有这些列，`cross_hw_v2` 会退回 shape-based fallback。
+
 ## 保持下游兼容的关键点
 
 最终训练仍依赖这些 builder 生成的列：
@@ -247,6 +271,10 @@ manifest 可以是 JSON array，也可以是：
   - `source_mode`
   - `combo`
   - `sample_group`
+  - `hardware_id`
+  - `hardware_family`
+  - `hardware_profile_name`
+  - `backend_family`
 - categorical features:
   - `op_type`
   - `node_scope`
@@ -254,6 +282,14 @@ manifest 可以是 JSON array，也可以是：
   - `arch_embedding_size`
   - `arch_mlp_bot`
   - `arch_mlp_top`
+- structural attrs / metadata passthrough:
+  - `op_attrs_json`
+  - `attr_axis`
+  - `attr_perm_json`
+  - `attr_axes_json`
+  - `attr_keepdims`
+  - `gather_unique_idx_count`
+  - `gather_working_set_eff_bytes`
 - numeric features:
   - 由 `feature_engineering.py` 和 analytical 特征构造自动补齐
 - labels:

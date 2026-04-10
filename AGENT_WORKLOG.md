@@ -542,3 +542,126 @@ Validation run:
 Open risks:
 - The merge-ready preset is intentionally much larger than the earlier hand-written presets, but it is still far smaller than the raw 195.9k-row DLRM-derived dataset because standalone profiling cost scales with combo count; closing that gap completely would require a materially longer sweep budget.
 - The current non-overlap filter operates on `(batch_size, num_indices_per_lookup)` support, which is the most practical existing contract-level proxy; it does not guarantee that other latent structural regimes are non-overlapping with DLRM-derived samples.
+
+### 2026-04-10 - Implement cross-hardware analytical v2 as a zero-shot-first parallel path
+
+Request summary:
+- Implement the "Cross-Hardware Analytical V2 Plan, Zero-Shot First" under `ORT/CPU_Perf_Model` without replacing the existing analytical mainline.
+- Make microbench input optional rather than mandatory, add a spec/family-prior-driven hardware signature path, extend the dataset contract with hardware identity and operator attrs, and add zero-shot / few-shot / uncertainty / LOHO / graph-eval entrypoints.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/__init__.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/README.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/__init__.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/spec_contracts.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/family_priors.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/signature_generator.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/service_curves.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/feature_extractors_v2.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/operators_v2.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/calibrate_global.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/uncertainty.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/evaluator.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/build_hw_signature.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_zero_shot_eval.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_few_shot_eval.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_uncertainty_eval.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_leave_one_hardware_out.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_graph_eval.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/hardware/collect_hw_signature.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/feature_engineering.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/dataset_builder.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/feature_contract.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/standalone_sweep.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/STANDALONE_OP_DATASET_CONTRACT.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+
+Behavior changes:
+- Added a new parallel `cross_hw_v2/` implementation that keeps the existing `cpu_perf_model/analytical` path unchanged.
+- Added zero-shot-first hardware signature generation:
+  - `H_sig = G(z_spec, z_family) ⊙ beta_calib`
+  - `z_spec` comes from existing hardware profiles or machine-optimizer-style specs
+  - `z_family` is inferred into stable family identifiers and rule-based priors
+  - measured microbench data is now an optional override instead of a required input
+- Added `service_curves.py` resolution with fixed precedence:
+  - `measured_override > family_prior > spec_derived`
+- Added analytical v2 operator predictors for:
+  - `Gather`
+  - `ReduceSum`
+  - `Elementwise`
+  - `GEMM/MatMul`
+  - `Transpose`
+  - `Concat`
+  - `Meta/View`
+- Added global-only few-shot calibration with:
+  - `beta_mem`
+  - `beta_compute`
+  - `beta_ctrl`
+  - `beta_tile`
+  and explicitly avoided per-op / per-hardware parameter fitting.
+- Added uncertainty-aware prediction output with interval estimates and high-quantile error reporting.
+- Added evaluation entrypoints for:
+  - zero-shot
+  - few-shot
+  - uncertainty
+  - leave-one-hardware-out
+  - graph-level scheduling reuse
+- Extended dataset/feature contract passthrough with stable metadata columns:
+  - `hardware_id`
+  - `hardware_family`
+  - `hardware_profile_name`
+  - `backend_family`
+  - `op_attrs_json`
+  - `attr_axis`
+  - `attr_perm_json`
+  - `attr_axes_json`
+  - `attr_keepdims`
+  - `gather_unique_idx_count`
+  - `gather_working_set_eff_bytes`
+- Updated standalone generation to emit those fields directly from true op attrs and Gather indices.
+- Fixed a real regression introduced while adding attr passthrough:
+  - `ReduceSum` and `Unsqueeze` keep `axes` in feature metadata, but `save_model(...)` no longer duplicates `axes` as an ONNX node attribute when the selected opset expects it as an auxiliary tensor input.
+- Fixed `cross_hw_v2/scripts/run_graph_eval.py` to carry `op_idx` through the dataset merge so the existing `schedule_engine.schedule_combo(...)` interface can consume v2 predictions.
+
+Validation run:
+- Static validation:
+  - `python3 -m py_compile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/feature_engineering.py /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/dataset_builder.py /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/feature_contract.py /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/standalone_sweep.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/__init__.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/spec_contracts.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/family_priors.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/signature_generator.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/service_curves.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/feature_extractors_v2.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/operators_v2.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/calibrate_global.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/uncertainty.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/evaluator.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/build_hw_signature.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_zero_shot_eval.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_few_shot_eval.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_uncertainty_eval.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_leave_one_hardware_out.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_graph_eval.py /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/hardware/collect_hw_signature.py`
+- Signature generation smoke test:
+  - `python3 /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/build_hw_signature.py --hardware-profile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/hardware_profile/kunpeng920_single_numa.yaml --output-json /tmp/cross_hw_v2_signature.json`
+  - observed family identity:
+    - `hardware_id = kunpeng920_single_numa`
+    - `hardware_family = hisilicon_kunpeng_920_armv8_2_a_neon`
+- Prediction smoke tests on a small synthetic operator dataset:
+  - `python3 /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_zero_shot_eval.py --dataset-csv /tmp/cross_hw_v2_smoke_dataset.csv --hardware-profile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/hardware_profile/kunpeng920_single_numa.yaml --output-dir /tmp/cross_hw_v2_zero_smoke`
+  - `python3 /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_few_shot_eval.py --dataset-csv /tmp/cross_hw_v2_smoke_dataset.csv --hardware-profile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/hardware_profile/kunpeng920_single_numa.yaml --output-dir /tmp/cross_hw_v2_few_smoke --k 8`
+  - `python3 /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_uncertainty_eval.py --dataset-csv /tmp/cross_hw_v2_smoke_dataset.csv --hardware-profile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/hardware_profile/kunpeng920_single_numa.yaml --output-dir /tmp/cross_hw_v2_unc_smoke --draws 32`
+- Real standalone -> dataset builder contract smoke test:
+  - `conda run -n ort python /data/qc/dlrm/ORT/CPU_Perf_Model/cli.py standalone --output-root /tmp/cross_hw_v2_contract_sources --ops Gather ReduceSum Transpose Concat --thread-values 1 --max-combos-per-op 1 --warmup-runs 1 --num-batches 2 --dataset-output-dir /tmp/cross_hw_v2_contract_dataset`
+  - verified `/tmp/cross_hw_v2_contract_dataset/dataset_full.csv` contains:
+    - `hardware_id`
+    - `hardware_family`
+    - `hardware_profile_name`
+    - `backend_family`
+    - `op_attrs_json`
+    - `attr_axis`
+    - `attr_perm_json`
+    - `attr_axes_json`
+    - `attr_keepdims`
+    - `gather_unique_idx_count`
+    - `gather_working_set_eff_bytes`
+- LOHO protocol smoke test:
+  - `python3 /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_leave_one_hardware_out.py --dataset-csv /tmp/cross_hw_v2_contract_dataset/dataset_full.csv --default-hardware-profile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/hardware_profile/kunpeng920_single_numa.yaml --output-dir /tmp/cross_hw_v2_loho_contract`
+  - observed expected single-hardware fallback note rather than a fake LOHO split.
+- Graph-eval smoke test on existing manifest-backed standalone artifacts:
+  - built a small subset from `/data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/standalone_dataset_generalization_strong/dataset_full.csv`
+  - `python3 /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_zero_shot_eval.py --dataset-csv /tmp/cross_hw_v2_graph_subset.csv --hardware-profile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/hardware_profile/kunpeng920_single_numa.yaml --output-dir /tmp/cross_hw_v2_graph_zero`
+  - `python3 /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_graph_eval.py --prediction-csv /tmp/cross_hw_v2_graph_zero/predictions.csv --dataset-csv /tmp/cross_hw_v2_graph_subset.csv --output-dir /tmp/cross_hw_v2_graph_eval --source-manifest /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/standalone_sources_generalization_strong/standalone_source_manifest.json`
+  - observed graph summary:
+    - `combo_count = 8`
+    - `mape = 1.4902144058649929`
+    - `mae_us = 72.44374153846663`
+
+Open risks:
+- The current `family_priors.py` implementation is intentionally rule-based / table-driven. It establishes the zero-shot plumbing, but cross-family accuracy still depends on broadening the family prior table and validating it on real multi-hardware datasets.
+- Real leave-one-hardware-out accuracy claims still require additional hardware groups; this implementation adds the protocol and stable grouping fields, but the current main dataset remains effectively single-hardware.
+- The uncertainty path currently uses engineering-grade interval propagation / Monte Carlo rather than a learned probabilistic meta-model; interval calibration should be revisited once multi-hardware evidence is available.
