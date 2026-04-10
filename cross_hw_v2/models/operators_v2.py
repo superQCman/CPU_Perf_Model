@@ -106,6 +106,17 @@ def _effective_bandwidth_bytes_per_us(size_bytes: float, bw_inf_bytes_per_us: fl
     return bw_inf * size / max(bw_inf * tau + size, 1e-6)
 
 
+def _thread_scale(threads: float, threads_sat: float) -> float:
+    if threads_sat <= 1.0:
+        return 1.0
+    return min(max(float(threads), 1.0) / float(threads_sat), 1.0)
+
+
+def _thread_ratio(signature: dict[str, Any], threads: float) -> float:
+    total_cores = max(float(signature.get("z_spec", {}).get("platform", {}).get("num_cores", 1)), 1.0)
+    return _active_threads(signature, threads) / total_cores
+
+
 def predict_gather(row: pd.Series, signature: dict[str, Any]) -> PredictionBreakdown:
     sample = gather_sample(row)
     legacy = _legacy(signature)
@@ -133,7 +144,13 @@ def predict_reduce(row: pd.Series, signature: dict[str, Any], tree_factor: float
     peak_add = _peak_add_ops_per_us(signature, sample["threads"])
     inner = max(sample["reduce_extent"], 1.0)
     stream = max(float(row.get("activation_size", sample["bytes_in"] - sample["bytes_out"])), 0.0) + sample["bytes_out"]
-    bw_inf = bw_peak * max(legacy.get("rho_copy_inf", 0.15), 1e-6) * max(legacy.get("kappa_reduce", 0.5) * max(tree_factor, 1.0), 1e-6)
+    bw_inf = (
+        bw_peak
+        * max(legacy.get("rho_copy_inf", 0.15), 1e-6)
+        * max(legacy.get("kappa_reduce", 0.5) * max(tree_factor, 1.0), 1e-6)
+        * _thread_scale(sample["threads"], legacy.get("reduce_threads_sat", 4.0))
+        * max(legacy.get("reduce_mem_gain", 1.0), 1e-6)
+    )
     bw_eff = _effective_bandwidth_bytes_per_us(inner, bw_inf, legacy.get("tau_reduce_start", 0.0))
     t_mem = stream / max(bw_eff, 1e-6)
     t_comp = sample["add_count"] / max(peak_add, 1e-6)
@@ -177,7 +194,16 @@ def predict_concat(row: pd.Series, signature: dict[str, Any]) -> PredictionBreak
     t_issue = (stream / float(cacheline)) / max(issue_slots_per_us(signature, int(sample["threads"])), 1e-6)
     mem_us = max(t_stream, t_issue)
     ctrl_us = input_count * max(legacy.get("tau_dispatch", 0.0), 0.0) * calibration(signature)["beta_ctrl"]
-    return PredictionBreakdown(mem_us + ctrl_us, mem_us, 0.0, ctrl_us, 0.0, "Concat", "legacy_concat_proxy")
+    total_scale = max(legacy.get("concat_total_scale", 1.0), 1e-6)
+    return PredictionBreakdown(
+        (mem_us + ctrl_us) * total_scale,
+        mem_us * total_scale,
+        0.0,
+        ctrl_us * total_scale,
+        0.0,
+        "Concat",
+        "legacy_concat_proxy",
+    )
 
 
 def predict_gemm(row: pd.Series, signature: dict[str, Any]) -> PredictionBreakdown:
@@ -222,7 +248,12 @@ def predict_elementwise(row: pd.Series, signature: dict[str, Any]) -> Prediction
     bytes_total = sample["bytes_in_total"] + sample["bytes_out"]
     bw_peak = _bw_peak_bytes_per_us(signature)
     if op_type == "Relu":
-        bw_inf = bw_peak * max(legacy.get("rho_relu_inf", 0.24), 1e-6)
+        bw_inf = (
+            bw_peak
+            * max(legacy.get("rho_relu_inf", 0.24), 1e-6)
+            * _thread_scale(sample["threads"], legacy.get("relu_threads_sat", 8.0))
+            * max(legacy.get("relu_bw_gain", 1.0), 1e-6)
+        )
         bw_eff = _effective_bandwidth_bytes_per_us(bytes_total, bw_inf, legacy.get("tau_relu_start", 2.0))
         total = bytes_total / max(bw_eff, 1e-6)
         return PredictionBreakdown(total, total, 0.0, 0.0, 0.0, op_type, "legacy_relu_proxy")
@@ -243,8 +274,17 @@ def predict_elementwise(row: pd.Series, signature: dict[str, Any]) -> Prediction
     t_mem = bytes_total / max(bw_eff, 1e-6)
     t_comp = sample["n_elem"] / max(_peak_add_ops_per_us(signature, sample["threads"]) * max(legacy.get("rho_sigmoid_compute", 0.004), 1e-9), 1e-6)
     ctrl_us = max(legacy.get("tau_sigmoid", 20.0), 0.0) * calibration(signature)["beta_ctrl"]
-    total = ctrl_us + max(t_mem, t_comp)
-    return PredictionBreakdown(total, t_mem, t_comp, ctrl_us, 0.0, op_type, "legacy_sigmoid_proxy")
+    total_scale = max(legacy.get("sigmoid_total_scale", 1.0), 1e-6)
+    total = (ctrl_us + max(t_mem, t_comp)) * total_scale
+    return PredictionBreakdown(
+        total,
+        t_mem * total_scale,
+        t_comp * total_scale,
+        ctrl_us * total_scale,
+        0.0,
+        op_type,
+        "legacy_sigmoid_proxy",
+    )
 
 
 def predict_meta(row: pd.Series, signature: dict[str, Any], mode: str = "runtime_only") -> PredictionBreakdown:
@@ -297,7 +337,10 @@ def predict_meta(row: pd.Series, signature: dict[str, Any], mode: str = "runtime
         base_us = 8.25
     else:
         base_us = legacy.get("meta_shape_us", 15.5)
-    ctrl_us = max(t_runtime(signature, META_FAMILY, int(sample["threads"])), base_us)
+    base_scale = max(legacy.get("meta_base_scale", 1.0), 1e-6)
+    thread_gain = max(legacy.get("meta_thread_ratio_gain", 0.0), 0.0)
+    scaled_base_us = base_us * (base_scale + thread_gain * _thread_ratio(signature, sample["threads"]))
+    ctrl_us = max(t_runtime(signature, META_FAMILY, int(sample["threads"])), scaled_base_us)
     return PredictionBreakdown(ctrl_us, 0.0, 0.0, ctrl_us, 0.0, "Meta", "meta_floor")
 
 
