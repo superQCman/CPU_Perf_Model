@@ -260,9 +260,11 @@ def _legacy_search_spec(
     rationale: str,
     affected_ops: list[str],
 ) -> dict[str, Any]:
+    bounded_center = max(float(lower), min(float(center), float(upper)))
     return {
         "path": ("legacy_proxy",),
-        "center": float(center),
+        "center": bounded_center,
+        "raw_center": float(center),
         "lower": float(lower),
         "upper": float(upper),
         "transform": str(transform),

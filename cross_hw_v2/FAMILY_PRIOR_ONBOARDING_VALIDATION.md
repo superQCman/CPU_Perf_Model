@@ -82,6 +82,45 @@
 
 这不是完整的 learned meta-model，但已经不是“手填一个固定点然后不解释”。
 
+### 3.1 Current Parameter Range Table
+
+下表对应当前 `onboarding_search_space()` 的可搜索参数。`center` 默认取 generic bootstrap prior；如果 bootstrap 值落在可行区间外，则先投影到最近边界。`range` 是 bounded search 的允许区间；`transform` 说明搜索是在 `linear` 还是 `log` 空间里做。
+
+| Parameter | Meaning | Center | Range | Transform | Main Families |
+| --- | --- | ---: | --- | --- | --- |
+| `rho_copy_inf` | copy-like 持续带宽分数 | `0.18` | `0.08 ~ 0.22` | `linear` | `Concat`, `Transpose`, `ReduceSum` |
+| `tau_dispatch` | 小 copy/control launch 开销，单位 `us` | `20.0` | `2.0 ~ 24.0` | `linear` | `Concat` |
+| `reduce_threads_sat` | reduction memory 扩展的线程饱和点 | `4.0` | `1.5 ~ min(num_cores, 8)` | `linear` | `ReduceSum` |
+| `reduce_mem_gain` | reduction memory proxy 的温和乘法修正 | `1.0` | `0.9 ~ 1.3` | `linear` | `ReduceSum` |
+| `relu_threads_sat` | `Relu` memory 扩展的线程饱和点 | `8.0` | `2.0 ~ min(num_cores, 12)` | `linear` | `Relu` |
+| `relu_bw_gain` | `Relu` memory inflation 系数 | `1.0` | `0.8 ~ 1.8` | `linear` | `Relu` |
+| `rho_relu_inf` | `Relu` 有效带宽分数 | `0.02` | `0.02 ~ 0.30` | `linear` | `Relu` |
+| `tau_relu_start` | `Relu` 小张量 startup 开销，单位 `us` | `0.0` | `0.0 ~ 4.0` | `linear` | `Relu` |
+| `rho_sigmoid_inf` | `Sigmoid` memory-side 带宽分数 | `0.04` | `0.005 ~ 0.08` | `log` | `Sigmoid` |
+| `rho_sigmoid_compute` | `Sigmoid` compute proxy 效率 | `1e-4` | `5e-5 ~ 8e-3` | `log` | `Sigmoid` |
+| `sigmoid_total_scale` | `Sigmoid` 总时长温和修正 | `1.0` | `0.5 ~ 1.2` | `linear` | `Sigmoid` |
+| `concat_total_scale` | `Concat` 总时长温和修正 | `1.0` | `0.8 ~ 1.4` | `linear` | `Concat` |
+| `meta_base_scale` | `Meta` 基础 floor 缩放 | `1.0` | `0.6 ~ 1.2` | `linear` | `Meta` |
+| `meta_thread_ratio_gain` | `Meta` 随 active-thread-ratio 膨胀的 gain | `0.0` | `0.0 ~ 3.0` | `linear` | `Meta` |
+| `m_stride` | `Transpose` stride proxy 缩放项 | `0.5` | `0.02 ~ 0.5` | `linear` | `Transpose` |
+| `M50` | `Gemm` 在 `M` 维上的饱和拐点 | `32.0` | `32.0 ~ 192.0` | `linear` | `Gemm` |
+| `N50` | `Gemm` 在 `N` 维上的饱和拐点 | `0.0` | `0.0 ~ 32.0` | `linear` | `Gemm` |
+| `K50` | `Gemm` 在 `K` 维上的饱和拐点 | `64.0` | `16.0 ~ 96.0` | `linear` | `Gemm` |
+| `rho_tiny_inf` | `MatMul`/tiny GEMM 的持续利用率 proxy | `0.30` | `0.12 ~ 0.35` | `linear` | `MatMul` |
+
+这些区间的设计原则是：
+
+- `rho_*` / `*_scale` / `*_gain`
+  - 只允许做有物理意义的温和比例修正，不允许把公式推到完全不同的 regime
+- `threads_sat`
+  - 上界受核数约束，但仍刻意限制在“中等线程数即可饱和”的合理区间
+- `tau_*`
+  - 保持在低微秒到低双位数微秒量级，避免把 predictor 退化成纯常数模型
+- `M50/N50/K50`
+  - 只允许在 tile-like knee 的尺度上调整，不允许扩大到任意矩阵维度
+- `log` 搜索
+  - 只用于本身跨度大、且数值始终为正的小量，例如 `rho_sigmoid_inf`、`rho_sigmoid_compute`
+
 ## 4. Validation Protocol
 
 验证脚本：

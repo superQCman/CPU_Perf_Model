@@ -1035,3 +1035,38 @@ Outcome:
 Open risks:
 - This validation is still single-family. It demonstrates that bounded onboarding can recover the current family prior from a generic bootstrap on held-out rows, but it is not yet a multi-family LOHO proof.
 - The current onboarding space intentionally targets the subset of prior parameters that materially affect `operators_v2.py` today. If the predictor formulas change substantially, the onboarding parameter set and rationale table must be refreshed alongside them.
+
+## 2026-04-10 - Add an explicit onboarding-parameter range table and fix bounded-center consistency
+
+Request summary:
+- Add a human-readable table documenting the current family-onboarding parameter ranges.
+- Re-check the onboarding search-space definition for consistency between bootstrap centers and bounded ranges.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/FAMILY_PRIOR_ONBOARDING_VALIDATION.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/family_priors.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+
+Behavior changes:
+- Added a static markdown table to `FAMILY_PRIOR_ONBOARDING_VALIDATION.md` covering:
+  - parameter meaning
+  - center
+  - bounded search range
+  - transform type
+  - major affected families
+- Fixed a real search-space inconsistency:
+  - `m_stride` previously had `center=8.0` while the allowed range was `0.02 ~ 0.5`
+  - `_legacy_search_spec()` now clamps the bootstrap center into the feasible range and records both `center` and `raw_center`
+- Re-ran the family-onboarding validation so the generated `parameter_table.csv` and summary artifacts reflect the corrected bounded center.
+
+Validation run:
+- `python - <<'PY' ... onboarding_search_space(48) ...` to confirm every parameter now satisfies `lower <= center <= upper`
+- `python -m py_compile /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/models/family_priors.py`
+- `git -C /data/qc/dlrm/ORT/CPU_Perf_Model diff --check`
+- `python /data/qc/dlrm/ORT/CPU_Perf_Model/cross_hw_v2/scripts/run_family_onboarding_eval.py --dataset-csv /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/cross_hw_v2_backfill/dataset_all_78910_nodrop_expected.csv --hardware-profile /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/hardware_profile/kunpeng920_single_numa.yaml --output-dir /data/qc/dlrm/ORT/CPU_Perf_Model/artifacts/latest/cross_hw_v2_family_onboarding_validation_kunpeng920`
+- Spot check:
+  - `parameter_table.csv` now reports `m_stride center = 0.5`, `lower = 0.02`, `upper = 0.5`
+
+Outcome:
+- The onboarding-parameter table is now directly readable from the repo without opening the Python source.
+- The search-space metadata is now internally consistent, so the statement “search starts from a bounded bootstrap center” is true for every parameter in the current onboarding set.
