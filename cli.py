@@ -94,6 +94,7 @@ def _build_dataset_from_args(args: argparse.Namespace) -> dict[str, Any]:
         output_dir=output_dir,
         case_pattern=args.case_pattern,
         selected_case_ids=selected_case_ids,
+        source_manifest=Path(args.source_manifest).resolve() if args.source_manifest else None,
         max_files_per_case=args.max_files_per_case,
         group_column=args.group_column,
         seed=args.seed,
@@ -469,6 +470,7 @@ def build_parser() -> argparse.ArgumentParser:
     dataset_parser.add_argument("--dataset-root", default="", help="Existing dataset root to reuse in-place.")
     dataset_parser.add_argument("--output-dir", default=str(DEFAULT_DATASET_ROOT))
     dataset_parser.add_argument("--case-pattern", default="features_extensible_case_*")
+    dataset_parser.add_argument("--source-manifest", default="")
     dataset_parser.add_argument("--selected-cases", nargs="*", default=None)
     dataset_parser.add_argument("--selected-cases-file", default="")
     dataset_parser.add_argument("--max-files-per-case", type=int, default=0)
@@ -544,6 +546,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--dataset-root", default="")
     run_parser.add_argument("--output-dir", default=str(DEFAULT_DATASET_ROOT))
     run_parser.add_argument("--case-pattern", default="features_extensible_case_*")
+    run_parser.add_argument("--source-manifest", default="")
     run_parser.add_argument("--selected-cases", nargs="*", default=None)
     run_parser.add_argument("--selected-cases-file", default="")
     run_parser.add_argument("--max-files-per-case", type=int, default=0)

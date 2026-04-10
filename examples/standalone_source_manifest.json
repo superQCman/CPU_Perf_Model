@@ -1,0 +1,22 @@
+{
+  "sources": [
+    {
+      "source_name": "standalone_gather_v1",
+      "case_id": "standalone_gather_v1",
+      "source_mode": "standalone",
+      "feature_root": "/absolute/path/to/standalone_gather/features",
+      "feature_glob": "*.csv",
+      "op_shapes_root": "/absolute/path/to/standalone_gather/op_shapes",
+      "profile_root": "/absolute/path/to/standalone_gather/onnx_profiles",
+      "log_root": "/absolute/path/to/standalone_gather/logs"
+    },
+    {
+      "source_name": "existing_case_10_run_4_6",
+      "case_id": "case_10_4_6",
+      "source_mode": "concurrent",
+      "feature_root": "/data/qc/dlrm/ORT/features_extensible_case_10_4_6",
+      "feature_glob": "bs*_nip*.csv",
+      "sweep_dir": "/data/qc/dlrm/ORT/sweep_runs_extensible_case_10_4_6"
+    }
+  ]
+}

@@ -82,6 +82,8 @@ RAW_COLUMNS = {
     "parameter_size",
 }
 
+DEFAULT_FEATURE_GLOB = "bs*_nip*.csv"
+
 
 def str2bool(value: str) -> bool:
     text = str(value).strip().lower()
@@ -105,6 +107,14 @@ def parse_args() -> argparse.Namespace:
         "--case-pattern",
         default="features_extensible_case_*",
         help="Glob-style pattern applied to feature case directories.",
+    )
+    parser.add_argument(
+        "--source-manifest",
+        default="",
+        help=(
+            "Optional JSON manifest describing arbitrary standalone operator sample sources. "
+            "When provided, dataset discovery no longer depends on features_extensible_case_* directories."
+        ),
     )
     parser.add_argument(
         "--selected-cases",
@@ -196,6 +206,92 @@ def infer_case_metadata(case_dir: Path) -> dict[str, Any]:
     }
 
 
+def _resolve_manifest_path(base_dir: Path, value: str) -> Path:
+    path = Path(value)
+    return path if path.is_absolute() else (base_dir / path)
+
+
+def _normalize_source_mode(value: Any) -> str:
+    text = str(value).strip()
+    return text if text else "external"
+
+
+def load_source_entries_from_manifest(manifest_path: Path) -> list[dict[str, Any]]:
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"Source manifest does not exist: {manifest_path}")
+
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if isinstance(payload, dict):
+        raw_entries = payload.get("sources")
+    else:
+        raw_entries = payload
+    if not isinstance(raw_entries, list):
+        raise ValueError("Source manifest must be a list or a dict with a 'sources' list")
+
+    base_dir = manifest_path.parent
+    entries: list[dict[str, Any]] = []
+    for index, raw in enumerate(raw_entries):
+        if not isinstance(raw, dict):
+            raise ValueError(f"Source manifest entry #{index} must be an object")
+
+        source_name = str(raw.get("source_name", "")).strip()
+        if not source_name:
+            raise ValueError(f"Source manifest entry #{index} is missing required field 'source_name'")
+
+        feature_root_text = str(raw.get("feature_root", "")).strip()
+        if not feature_root_text:
+            raise ValueError(
+                f"Source manifest entry {source_name!r} is missing required field 'feature_root'"
+            )
+
+        feature_root = _resolve_manifest_path(base_dir, feature_root_text).resolve()
+        if not feature_root.exists():
+            raise FileNotFoundError(
+                f"Feature root for source {source_name!r} does not exist: {feature_root}"
+            )
+
+        sweep_dir_text = str(raw.get("sweep_dir", "")).strip()
+        sweep_dir = _resolve_manifest_path(base_dir, sweep_dir_text).resolve() if sweep_dir_text else None
+        op_shapes_root_text = str(raw.get("op_shapes_root", "")).strip()
+        op_shapes_root = (
+            _resolve_manifest_path(base_dir, op_shapes_root_text).resolve()
+            if op_shapes_root_text
+            else ((sweep_dir / "op_shapes").resolve() if sweep_dir else None)
+        )
+        profile_root_text = str(raw.get("profile_root", "")).strip()
+        profile_root = (
+            _resolve_manifest_path(base_dir, profile_root_text).resolve()
+            if profile_root_text
+            else ((sweep_dir / "onnx_profiles").resolve() if sweep_dir else None)
+        )
+        log_root_text = str(raw.get("log_root", "")).strip()
+        log_root = (
+            _resolve_manifest_path(base_dir, log_root_text).resolve()
+            if log_root_text
+            else ((sweep_dir / "logs").resolve() if sweep_dir else None)
+        )
+
+        case_id = str(raw.get("case_id", source_name)).strip() or source_name
+        entry = {
+            "case_id": case_id,
+            "source_name": source_name,
+            "source_mode": _normalize_source_mode(raw.get("source_mode", "external")),
+            "case_dir": feature_root,
+            "feature_glob": str(raw.get("feature_glob", DEFAULT_FEATURE_GLOB)).strip() or DEFAULT_FEATURE_GLOB,
+        }
+        if sweep_dir is not None:
+            entry["sweep_dir"] = sweep_dir
+        if op_shapes_root is not None:
+            entry["op_shapes_root"] = op_shapes_root
+        if profile_root is not None:
+            entry["profile_root"] = profile_root
+        if log_root is not None:
+            entry["log_root"] = log_root
+        entries.append(entry)
+
+    return entries
+
+
 def split_case_selector_tokens(value: str) -> list[str]:
     return [token for token in re.split(r"[\s,]+", value.strip()) if token]
 
@@ -276,7 +372,18 @@ def discover_case_entries() -> list[dict[str, Any]]:
     return case_entries
 
 
+def resolve_source_entries(source_manifest: Path | None) -> list[dict[str, Any]]:
+    if source_manifest is not None:
+        return load_source_entries_from_manifest(source_manifest)
+    return discover_case_entries()
+
+
 def op_shapes_path_for_combo(case_meta: dict[str, Any], combo: str) -> Path:
+    if "op_shapes_root" in case_meta:
+        batch_size, num_indices = split_combo(combo)
+        if batch_size is None or num_indices is None:
+            return Path(case_meta["op_shapes_root"]) / f"{combo}.csv"
+        return Path(case_meta["op_shapes_root"]) / f"op_shapes_{batch_size}_{num_indices}.csv"
     batch_size, num_indices = split_combo(combo)
     if batch_size is None or num_indices is None:
         return case_meta["sweep_dir"] / "op_shapes" / f"{combo}.csv"
@@ -325,10 +432,14 @@ def resolve_dataset_feature_dialect(
 
 
 def profile_timeline_path_for_combo(case_meta: dict[str, Any], combo: str) -> Path:
+    if "profile_root" in case_meta:
+        return Path(case_meta["profile_root"]) / combo / "branch_parallel_op_timeline.csv"
     return case_meta["sweep_dir"] / "onnx_profiles" / combo / "branch_parallel_op_timeline.csv"
 
 
 def run_log_path_for_combo(case_meta: dict[str, Any], combo: str) -> Path:
+    if "log_root" in case_meta:
+        return Path(case_meta["log_root"]) / combo / "run_ort.log"
     return case_meta["sweep_dir"] / "logs" / combo / "run_ort.log"
 
 
@@ -598,6 +709,7 @@ def build_dataset(
     output_dir: Path,
     case_pattern: str,
     selected_case_ids: list[str] | None,
+    source_manifest: Path | None,
     max_files_per_case: int,
     group_column: str,
     seed: int,
@@ -611,18 +723,29 @@ def build_dataset(
 ) -> dict[str, Any]:
     if abs(sum(ratios.values()) - 1.0) > 1e-9:
         raise ValueError(f"Split ratios must sum to 1.0, got {ratios}")
+    effective_case_pattern = (
+        "*"
+        if source_manifest is not None and case_pattern == "features_extensible_case_*"
+        else case_pattern
+    )
     effective_hardware_profile_path = (
         hardware_profile_path.resolve() if hardware_profile_path is not None else HARDWARE_PROFILE_PATH.resolve()
     )
 
-    all_case_entries = discover_case_entries()
+    all_case_entries = resolve_source_entries(source_manifest)
     if not all_case_entries:
+        if source_manifest is not None:
+            raise FileNotFoundError(f"No source entries were found in {source_manifest}")
         raise FileNotFoundError(f"No case directories were found under {ORT_ROOT}")
 
     case_entries = [
         entry
         for entry in all_case_entries
-        if fnmatch.fnmatch(entry["case_dir"].name, case_pattern)
+        if (
+            fnmatch.fnmatch(entry["case_dir"].name, effective_case_pattern)
+            or fnmatch.fnmatch(entry["source_name"], effective_case_pattern)
+            or fnmatch.fnmatch(entry["case_id"], effective_case_pattern)
+        )
         and (selected_case_ids is None or entry["case_id"] in selected_case_ids)
     ]
     if selected_case_ids is not None:
@@ -632,17 +755,18 @@ def build_dataset(
             available_case_ids = [entry["case_id"] for entry in all_case_entries]
             raise FileNotFoundError(
                 "Selected cases were not found after applying filters: "
-                f"{missing_case_ids}. case_pattern={case_pattern!r}, available_cases={available_case_ids}"
+                f"{missing_case_ids}. case_pattern={effective_case_pattern!r}, available_cases={available_case_ids}"
             )
 
     if not case_entries:
-        raise FileNotFoundError(f"No case directories matched pattern {case_pattern!r}")
+        raise FileNotFoundError(f"No case directories matched pattern {effective_case_pattern!r}")
 
     frames: list[pd.DataFrame] = []
     case_file_counts: dict[str, int] = {}
     for case_meta in case_entries:
         case_dir = Path(case_meta["case_dir"])
-        feature_csvs = sorted(case_dir.glob("bs*_nip*.csv"))
+        feature_glob = str(case_meta.get("feature_glob", DEFAULT_FEATURE_GLOB)).strip() or DEFAULT_FEATURE_GLOB
+        feature_csvs = sorted(case_dir.glob(feature_glob))
         if max_files_per_case > 0:
             feature_csvs = feature_csvs[:max_files_per_case]
         case_file_counts[case_meta["case_id"]] = len(feature_csvs)
@@ -779,8 +903,9 @@ def build_dataset(
     post_filter_row_count = int(len(dataset))
     summary = {
         "ort_root": str(ORT_ROOT),
-        "case_pattern": case_pattern,
+        "case_pattern": effective_case_pattern,
         "selected_cases": selected_case_ids,
+        "source_manifest": "" if source_manifest is None else str(source_manifest),
         "feature_dialect_requested": feature_dialect,
         "feature_dialect": resolved_feature_dialect,
         "observed_feature_dialects": observed_feature_dialects,
@@ -842,6 +967,7 @@ def main() -> None:
         output_dir=Path(args.output_dir),
         case_pattern=args.case_pattern,
         selected_case_ids=selected_case_ids,
+        source_manifest=Path(args.source_manifest).resolve() if args.source_manifest else None,
         max_files_per_case=args.max_files_per_case,
         group_column=args.group_column,
         seed=args.seed,

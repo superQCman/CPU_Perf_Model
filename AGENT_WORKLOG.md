@@ -253,3 +253,48 @@ Validation run:
 Open risks:
 - Full iterative `search` remains expensive because `prepare_heavy_prediction_frame()` still dominates per-candidate analytical rebuild time; the current fixes remove two redundant full-dataset feature-engineering passes, but they do not yet cache heavy-family shape preparation.
 - The manual validation report currently contains three fully scored candidates (`host.numa_tiles=2`, `host.numa_tiles=4`, and `host.numa_tiles=4 + cpu_clock_ghz=3.0`) plus the filtered baseline; the unfinished bandwidth candidate artifact was intentionally left out of the repaired report once the existing scored set was sufficient to validate optimizer directionality.
+
+### 2026-04-10 - Add manifest-driven standalone operator dataset sources
+
+Request summary:
+- Make the dataset build path accept standalone operator sample sources instead of being hard-wired to DLRM `features_extensible_case_*`.
+- Keep the emitted dataset contract unchanged so the resulting data can still flow into the existing analytical and MLP training stages.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cli.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/dataset_builder.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/STANDALONE_OP_DATASET_CONTRACT.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/examples/standalone_source_manifest.json`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+
+Behavior changes:
+- Added `--source-manifest` to the `dataset` and `run` CLI paths.
+- Extended `cpu_perf_model.dataset_builder` so dataset discovery can now load arbitrary source entries from a JSON manifest instead of only scanning `features_extensible_case_*`.
+- Added per-source support for:
+  - `feature_root`
+  - `feature_glob`
+  - `sweep_dir`
+  - explicit `op_shapes_root`
+  - explicit `profile_root`
+  - explicit `log_root`
+  - custom `source_name`, `case_id`, and `source_mode`
+- Kept the downstream output contract unchanged:
+  - `dataset_full.csv`
+  - `train.csv`
+  - `val.csv`
+  - `test.csv`
+  - `feature_columns.json`
+- Added an automatic manifest-mode fallback that widens the default `case_pattern` from `features_extensible_case_*` to `*`, so standalone source names are not filtered out accidentally.
+- Added a dedicated contract note plus example manifest to document how future standalone op sweeps should be organized before feeding them into `CPU_Perf_Model`.
+
+Validation run:
+- `python3 -m py_compile /data/qc/dlrm/ORT/CPU_Perf_Model/cli.py /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/dataset_builder.py`
+- `git -C /data/qc/dlrm/ORT/CPU_Perf_Model diff --check`
+- Smoke test with manifest re-pointing an existing DLRM case source:
+  - `python3 /data/qc/dlrm/ORT/CPU_Perf_Model/cli.py dataset --source-manifest /tmp/cpu_perf_model_manifest_smoke.json --selected-cases case_10_4_6 --max-files-per-case 1 --output-dir /tmp/cpu_perf_model_manifest_smoke_out --profile-instability-threshold 2.0`
+- Smoke test with a manifest entry whose `source_name` no longer matches the old `features_extensible_case_*` pattern:
+  - `python3 /data/qc/dlrm/ORT/CPU_Perf_Model/cli.py dataset --source-manifest /tmp/cpu_perf_model_manifest_smoke2.json --max-files-per-case 1 --output-dir /tmp/cpu_perf_model_manifest_smoke_out2 --profile-instability-threshold 2.0`
+
+Open risks:
+- This change adds a compatible ingestion path, not a full standalone operator execution runner; the user still needs an upstream sweep process that writes feature CSVs, `op_shapes`, and per-combo profile timelines.
+- The current manifest contract assumes each standalone source can still provide per-combo `branch_parallel_op_timeline.csv` labels and enough shape metadata for `feature_engineering.py`; if a future standalone runner omits those sidecars, a second-stage adapter will still be needed.
