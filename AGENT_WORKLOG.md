@@ -777,3 +777,43 @@ Open risks:
 - This turn materially improved `cross_hw_v2` relative to the earlier retry (`K=16 holdout MAPE 0.6004 -> 0.4562`, `K=0 MAPE 0.7115 -> 0.4970`), but it still does not meet the requested thresholds and still does not beat the current analytical mainline.
 - The dominant remaining blocker is `Gather`: the old dataset lacks true per-sample unique-index statistics, so zero-shot and few-shot both still rely on a fallback occupancy-style estimate that leaves large, irreducible uncertainty in effective random-read traffic.
 - `Meta` and `Concat` now use practical floors, but their remaining row-mean MAPE suggests the current v2 control-path abstraction is still too coarse for low-duration operators on this dataset.
+
+### 2026-04-10 - Enforce single-NUMA startup for standalone operator sweeps
+
+Request summary:
+- Add a hard single-NUMA execution constraint to the standalone single-op sweep path so the runtime matches the existing single-NUMA modeling assumption instead of leaving NUMA placement to OS scheduling.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cli.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/standalone_sweep.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/examples/run_standalone_generalization_strong.sh`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/examples/run_standalone_merge_ready.sh`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/STANDALONE_OP_DATASET_CONTRACT.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+
+Behavior changes:
+- Added `--numa-node` to `cli.py standalone`, defaulting to `0`.
+- Standalone sweeps now re-exec through `numactl --cpunodebind=<node> --membind=<node>` before ORT profiling begins, so both CPU execution and memory allocation are confined to one NUMA node by default.
+- Added host-side validation for the requested NUMA node using `/sys/devices/system/node/online` and fail-fast error handling when `numactl` is unavailable or the node id is invalid.
+- Added `--numa-node -1` as an explicit escape hatch when binding must be disabled.
+- Recorded effective NUMA binding metadata in `standalone_sweep_summary.json` and each combo's `logs/<combo>/run_ort.log`.
+- Updated the high-generalization and merge-ready helper scripts to default to `NUMA_NODE=0` unless the caller overrides it in the environment.
+- Updated the standalone dataset contract to document the new default single-NUMA execution behavior and the new CLI flag.
+
+Validation run:
+- Static checks:
+  - `python3 -m py_compile /data/qc/dlrm/ORT/CPU_Perf_Model/cli.py /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/standalone_sweep.py`
+  - `git -C /data/qc/dlrm/ORT/CPU_Perf_Model diff --check`
+- Runtime smoke test:
+  - `conda run -n ort python /data/qc/dlrm/ORT/CPU_Perf_Model/cli.py standalone --output-root /tmp/cpu_perf_model_standalone_numa_smoke --ops Add --numa-node 0 --thread-values 1 --max-combos-per-op 1 --warmup-runs 1 --num-batches 2 --dataset-output-dir /tmp/cpu_perf_model_standalone_numa_dataset_smoke`
+  - Verified `standalone_sweep_summary.json` contains:
+    - `"single_numa_enforced": true`
+    - `"numa_node": 0`
+    - `"numactl_path": "/usr/bin/numactl"`
+  - Verified `run_ort.log` contains:
+    - `Single NUMA enforced: True`
+    - `NUMA node: 0`
+
+Open risks:
+- This change enforces process-level and memory-placement binding for the standalone runner, but it still assumes the target host exposes a stable `numactl` interface and standard Linux NUMA sysfs metadata.
+- The current implementation binds to a single NUMA node but does not yet auto-size `--thread-values` against that node's core count; callers can still request overly large intra-op thread counts for the chosen node.

@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import copy
 import json
+import os
 import shutil
 from dataclasses import dataclass
 from itertools import product
@@ -53,6 +54,9 @@ DEFAULT_OPS = (
 )
 
 DEFAULT_STANDALONE_SWEEP_CONFIG_PATH = PROJECT_ROOT / "configs" / "standalone_op_sweep.default.json"
+_NUMA_REEXEC_ACTIVE_ENV = "CPU_PERF_MODEL_NUMA_REEXEC_ACTIVE"
+_NUMA_NODE_ENV = "CPU_PERF_MODEL_NUMA_NODE"
+_NUMA_NUMACTL_ENV = "CPU_PERF_MODEL_NUMACTL_PATH"
 
 
 @dataclass(frozen=True)
@@ -127,6 +131,16 @@ def write_csv(rows: list[dict[str, Any]], path: Path) -> None:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)
+
+
+def current_numa_binding_metadata() -> dict[str, Any]:
+    numa_node = os.environ.get(_NUMA_NODE_ENV, "").strip()
+    numactl_path = os.environ.get(_NUMA_NUMACTL_ENV, "").strip()
+    return {
+        "single_numa_enforced": os.environ.get(_NUMA_REEXEC_ACTIVE_ENV) == "1",
+        "numa_node": int(numa_node) if numa_node else None,
+        "numactl_path": numactl_path or None,
+    }
 
 
 def dtype_size(dtype: str) -> int:
@@ -1182,6 +1196,7 @@ def materialize_case(
     warmup_runs: int,
     num_batches: int,
     hardware_identity: dict[str, str],
+    numa_binding: dict[str, Any],
 ) -> dict[str, Any]:
     model_path = source_root / "models" / f"{case.combo_name}.onnx"
     feature_csv = source_root / "features" / f"{case.combo_name}.csv"
@@ -1206,7 +1221,13 @@ def materialize_case(
 
     ensure_dir(log_dir)
     (log_dir / "run_ort.log").write_text(
-        f"Intra threads : {case.num_threads}\nProvider: CPUExecutionProvider\n",
+        (
+            f"Intra threads : {case.num_threads}\n"
+            "Provider: CPUExecutionProvider\n"
+            f"Single NUMA enforced: {numa_binding.get('single_numa_enforced', False)}\n"
+            f"NUMA node: {numa_binding.get('numa_node', '')}\n"
+            f"numactl path: {numa_binding.get('numactl_path', '')}\n"
+        ),
         encoding="utf-8",
     )
     return {
@@ -1295,6 +1316,7 @@ def run_standalone_sweep(
     source_roots: dict[str, Path] = {}
     materialized: dict[str, list[dict[str, Any]]] = {}
     hardware_identity = load_hardware_identity(hardware_profile_path)
+    numa_binding = current_numa_binding_metadata()
     for source_name, cases in cases_by_source.items():
         source_root = ensure_dir(output_root / source_name)
         source_roots[source_name] = source_root
@@ -1307,6 +1329,7 @@ def run_standalone_sweep(
                     warmup_runs=warmup_runs,
                     num_batches=num_batches,
                     hardware_identity=hardware_identity,
+                    numa_binding=numa_binding,
                 )
             )
 
@@ -1320,6 +1343,7 @@ def run_standalone_sweep(
         "max_combos_per_op": int(max_combos_per_op),
         "warmup_runs": int(warmup_runs),
         "num_batches": int(num_batches),
+        "numa_binding": numa_binding,
         "source_count": len(source_roots),
         "combo_count_by_source": {source: len(items) for source, items in materialized.items()},
         "source_manifest": str(manifest_path),

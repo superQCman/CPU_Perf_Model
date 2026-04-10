@@ -21,6 +21,7 @@ python ORT/CPU_Perf_Model/cli.py standalone \
   --output-root ORT/CPU_Perf_Model/artifacts/latest/standalone_sources \
   --ops all \
   --sweep-config ORT/CPU_Perf_Model/configs/standalone_op_sweep.default.json \
+  --numa-node 0 \
   --thread-values 1,2,4,8 \
   --max-combos-per-op 32 \
   --num-batches 5 \
@@ -35,6 +36,23 @@ python ORT/CPU_Perf_Model/cli.py standalone \
 4. 自动写出 `standalone_source_manifest.json`
 5. 将实际使用的 sweep 配置快照落盘为 `standalone_sweep_config_resolved.json`
 6. 可选继续构建最终 `dataset_full.csv`
+
+默认情况下，`cli.py standalone` 现在会强制使用：
+
+- `numactl --cpunodebind=<node> --membind=<node>`
+
+也就是不仅把执行线程限制在单个 NUMA node，还把内存分配固定在同一个 node，避免“建模口径是 single-NUMA，但实际执行被 OS 调度到跨 NUMA”这种污染。默认 node 是 `0`，可通过：
+
+- `--numa-node <id>`
+
+切换到其他本地 NUMA node；如果确实想关闭强制单 NUMA 约束，可显式传：
+
+- `--numa-node -1`
+
+实际生效的 NUMA 绑定信息会写进：
+
+- `standalone_sweep_summary.json`
+- 每个 combo 的 `logs/<combo>/run_ort.log`
 
 ## Sweep Config
 
@@ -65,6 +83,10 @@ standalone 参数范围不再写死在 Python 中，默认配置放在：
 `cli.py standalone` 支持：
 
 - `--sweep-config <path>`
+- `--numa-node <id>`
+  - 默认 `0`
+  - 通过 `numactl --cpunodebind --membind` 强制单 NUMA 启动
+  - 传 `-1` 可关闭
 
 配置文件支持：
 
@@ -120,6 +142,7 @@ python ORT/CPU_Perf_Model/cli.py standalone \
   --output-root ORT/CPU_Perf_Model/artifacts/latest/standalone_sources_custom \
   --ops Gather MatMul \
   --sweep-config /path/to/standalone_override.yaml \
+  --numa-node 0 \
   --thread-values 1,2,4,8 \
   --max-combos-per-op 64 \
   --dataset-output-dir ORT/CPU_Perf_Model/artifacts/latest/standalone_dataset_custom
@@ -134,6 +157,7 @@ bash ORT/CPU_Perf_Model/examples/run_standalone_generalization_strong.sh
 它默认会使用：
 
 - `configs/standalone_op_sweep.generalization_strong.yaml`
+- `--numa-node 0`
 - `--thread-values 1,2,4,8,16`
 - `--max-combos-per-op 96`
 - `--warmup-runs 2`
@@ -162,6 +186,7 @@ bash ORT/CPU_Perf_Model/examples/run_standalone_merge_ready.sh
 
 默认运行参数：
 
+- `--numa-node 0`
 - `--thread-values 1,2,4,8,16`
 - `--max-combos-per-op 0`
   - 表示不再额外截断，直接使用生成脚本产出的完整大配置

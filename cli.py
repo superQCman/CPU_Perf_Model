@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +49,9 @@ from cpu_perf_model.standalone_sweep import run_standalone_sweep
 
 CLASSED_DEFAULT_HIDDEN_LAYERS = "128,128,128,128,128"
 CLASSED_DEFAULT_MAX_ITER = 300
+_NUMA_REEXEC_ACTIVE_ENV = "CPU_PERF_MODEL_NUMA_REEXEC_ACTIVE"
+_NUMA_NODE_ENV = "CPU_PERF_MODEL_NUMA_NODE"
+_NUMA_NUMACTL_ENV = "CPU_PERF_MODEL_NUMACTL_PATH"
 
 
 def _bool_flag(text: str) -> bool:
@@ -396,7 +402,65 @@ def _parse_thread_values(text: str) -> list[int]:
     return values
 
 
+def _available_numa_nodes() -> list[int]:
+    online_path = Path("/sys/devices/system/node/online")
+    if not online_path.exists():
+        return []
+    text = online_path.read_text(encoding="utf-8").strip()
+    if not text:
+        return []
+    nodes: list[int] = []
+    for token in text.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if "-" in token:
+            start_text, end_text = token.split("-", 1)
+            start = int(start_text)
+            end = int(end_text)
+            nodes.extend(range(start, end + 1))
+            continue
+        nodes.append(int(token))
+    return sorted(set(nodes))
+
+
+def _ensure_standalone_numa_binding(args: argparse.Namespace) -> None:
+    numa_node = int(args.numa_node)
+    if numa_node < 0:
+        return
+    if os.environ.get(_NUMA_REEXEC_ACTIVE_ENV) == "1":
+        return
+
+    available_nodes = _available_numa_nodes()
+    if available_nodes and numa_node not in available_nodes:
+        raise ValueError(
+            f"Requested NUMA node {numa_node} is not available on this host. Available nodes: {available_nodes}"
+        )
+
+    numactl_path = shutil.which("numactl")
+    if not numactl_path:
+        raise FileNotFoundError(
+            "Standalone single-NUMA binding requires `numactl`, but it was not found in PATH. "
+            "Install `numactl` or rerun with `--numa-node -1` to disable forced binding."
+        )
+
+    env = dict(os.environ)
+    env[_NUMA_REEXEC_ACTIVE_ENV] = "1"
+    env[_NUMA_NODE_ENV] = str(numa_node)
+    env[_NUMA_NUMACTL_ENV] = numactl_path
+    command = [
+        numactl_path,
+        f"--cpunodebind={numa_node}",
+        f"--membind={numa_node}",
+        sys.executable,
+        *sys.argv,
+    ]
+    completed = subprocess.run(command, env=env, check=False)
+    raise SystemExit(completed.returncode)
+
+
 def _run_standalone_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    _ensure_standalone_numa_binding(args)
     return run_standalone_sweep(
         output_root=Path(args.output_root),
         requested_ops=list(args.ops or ["all"]),
@@ -601,6 +665,12 @@ def build_parser() -> argparse.ArgumentParser:
     standalone_parser.add_argument("--dataset-output-dir", default="")
     standalone_parser.add_argument("--feature-dialect", default="no_trace")
     standalone_parser.add_argument("--hardware-json", default="")
+    standalone_parser.add_argument(
+        "--numa-node",
+        type=int,
+        default=0,
+        help="Force standalone sweep execution onto a single NUMA node via numactl. Use -1 to disable.",
+    )
     standalone_parser.add_argument("--drop-first-profile-batch", type=_bool_flag, default=True)
     standalone_parser.add_argument("--profile-instability-metric", default="last2_range_ratio")
     standalone_parser.add_argument("--profile-instability-threshold", type=float, default=2.0)
