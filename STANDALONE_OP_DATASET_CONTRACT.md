@@ -47,6 +47,21 @@ standalone 参数范围不再写死在 Python 中，默认配置放在：
 - `ORT/CPU_Perf_Model/configs/standalone_op_sweep.generalization_strong.yaml`
 - `ORT/CPU_Perf_Model/examples/run_standalone_generalization_strong.sh`
 
+如果你要把 standalone 数据和：
+
+- `ORT/single_op_stage1_mlp/artifacts/latest/dataset_all_78910_nodrop`
+
+合并训练，并且希望：
+
+- standalone 规模明显更大
+- 尽量避开 DLRM 数据里已经覆盖过的 `(batch_size, num_indices_per_lookup)` 支持域
+
+则优先使用：
+
+- `ORT/CPU_Perf_Model/configs/standalone_op_sweep.merge_ready.yaml`
+- `ORT/CPU_Perf_Model/examples/generate_merge_ready_standalone_config.py`
+- `ORT/CPU_Perf_Model/examples/run_standalone_merge_ready.sh`
+
 `cli.py standalone` 支持：
 
 - `--sweep-config <path>`
@@ -121,6 +136,35 @@ bash ORT/CPU_Perf_Model/examples/run_standalone_generalization_strong.sh
 - `configs/standalone_op_sweep.generalization_strong.yaml`
 - `--thread-values 1,2,4,8,16`
 - `--max-combos-per-op 96`
+- `--warmup-runs 2`
+- `--num-batches 5`
+
+如果你当前目标是“和 `dataset_all_78910_nodrop` 合并训练，同时尽量少重复它已有支持域”，建议直接跑 merge-ready 脚本：
+
+```bash
+bash ORT/CPU_Perf_Model/examples/run_standalone_merge_ready.sh
+```
+
+这条脚本会先：
+
+1. 读取 `dataset_all_78910_nodrop/dataset_full.csv`
+2. 提取其中已有的 `(batch_size, num_indices_per_lookup)` 组合
+3. 生成一个更大规模的 standalone sweep 配置
+4. 在生成配置时尽量过滤这些已覆盖组合
+5. 再启动 standalone sweep 和 dataset builder
+
+默认输出：
+
+- source root:
+  - `ORT/CPU_Perf_Model/artifacts/latest/standalone_sources_merge_ready`
+- dataset root:
+  - `ORT/CPU_Perf_Model/artifacts/latest/standalone_dataset_merge_ready`
+
+默认运行参数：
+
+- `--thread-values 1,2,4,8,16`
+- `--max-combos-per-op 0`
+  - 表示不再额外截断，直接使用生成脚本产出的完整大配置
 - `--warmup-runs 2`
 - `--num-batches 5`
 

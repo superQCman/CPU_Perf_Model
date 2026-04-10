@@ -498,3 +498,47 @@ Validation run:
 
 Open risks:
 - This closes the main structural-op validation gap, but element-type realism and workload-pattern realism are still separate concerns; a config can now be structurally valid while still being weak from a generalization-design perspective.
+
+### 2026-04-10 - Add merge-ready standalone config generation aligned against the DLRM support domain
+
+Request summary:
+- Increase standalone sweep scale substantially beyond the earlier hand-written presets.
+- Make the larger standalone sweep avoid as much overlap as practical with `dataset_all_78910_nodrop` so the merged training set gains new support instead of mostly re-sampling the same `(batch_size, num_indices_per_lookup)` region.
+
+Files changed:
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/configs/standalone_op_sweep.merge_ready.yaml`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/examples/generate_merge_ready_standalone_config.py`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/examples/run_standalone_merge_ready.sh`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/STANDALONE_OP_DATASET_CONTRACT.md`
+- `/data/qc/dlrm/ORT/CPU_Perf_Model/AGENT_WORKLOG.md`
+
+Behavior changes:
+- Added `examples/generate_merge_ready_standalone_config.py`, which reads `ORT/single_op_stage1_mlp/artifacts/latest/dataset_all_78910_nodrop/dataset_full.csv`, extracts existing `(batch_size, num_indices_per_lookup)` support, and generates a larger standalone sweep config that filters out those overlap pairs before sampling per-op candidates.
+- Added a checked-in generated config at `configs/standalone_op_sweep.merge_ready.yaml` so the larger non-overlap preset can be used immediately without regenerating it first.
+- Added `examples/run_standalone_merge_ready.sh` to:
+  - regenerate the merge-ready config against the latest reference dataset
+  - run the standalone sweep with that config
+  - keep `--max-combos-per-op 0` so the generated large config is not truncated again
+- The current generated merge-ready preset targets:
+  - `192` configs for most op families
+  - `256` configs for `MatMul`, `Gemm`, and `Gather`
+  - estimated base combos without thread expansion: `3328`
+  - estimated rows with default `--thread-values 1,2,4,8,16`: about `16640`
+- Updated the standalone contract doc to recommend the merge-ready path when the goal is to merge standalone data with `dataset_all_78910_nodrop` and reduce support-domain overlap.
+
+Validation run:
+- `python3 -m py_compile /data/qc/dlrm/ORT/CPU_Perf_Model/examples/generate_merge_ready_standalone_config.py /data/qc/dlrm/ORT/CPU_Perf_Model/cli.py /data/qc/dlrm/ORT/CPU_Perf_Model/cpu_perf_model/standalone_sweep.py`
+- `bash -n /data/qc/dlrm/ORT/CPU_Perf_Model/examples/run_standalone_merge_ready.sh`
+- `git -C /data/qc/dlrm/ORT/CPU_Perf_Model diff --check`
+- Support-domain audit against the reference dataset:
+  - observed `dataset_all_78910_nodrop` support size: `363` unique `(batch_size, num_indices_per_lookup)` pairs
+- Merge-ready config generation:
+  - `python3 /data/qc/dlrm/ORT/CPU_Perf_Model/examples/generate_merge_ready_standalone_config.py --output-config /tmp/standalone_op_sweep.merge_ready.yaml`
+  - `python3 /data/qc/dlrm/ORT/CPU_Perf_Model/examples/generate_merge_ready_standalone_config.py --output-config /data/qc/dlrm/ORT/CPU_Perf_Model/configs/standalone_op_sweep.merge_ready.yaml`
+  - observed generated summary:
+    - excluded overlap pairs: `363`
+    - estimated base combos without threads: `3328`
+
+Open risks:
+- The merge-ready preset is intentionally much larger than the earlier hand-written presets, but it is still far smaller than the raw 195.9k-row DLRM-derived dataset because standalone profiling cost scales with combo count; closing that gap completely would require a materially longer sweep budget.
+- The current non-overlap filter operates on `(batch_size, num_indices_per_lookup)` support, which is the most practical existing contract-level proxy; it does not guarantee that other latent structural regimes are non-overlapping with DLRM-derived samples.
